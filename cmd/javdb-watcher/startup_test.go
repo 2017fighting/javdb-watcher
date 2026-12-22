@@ -1,15 +1,12 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,8 +14,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 )
@@ -207,32 +202,6 @@ func newFakeQBTLoginOK(t *testing.T) (*recordedLogin, *httptest.Server) {
 	return rec, srv
 }
 
-func runInProcessWithJavDB(t *testing.T, srv *httptest.Server, config string, env map[string]string) (int, string, []map[string]any) {
-	t.Helper()
-	_, qbtSrv := newFakeQBTLoginOK(t)
-	return runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
-}
-
-func runInProcessWithJavDBAndQBT(t *testing.T, srv *httptest.Server, qbtURL, config string, env map[string]string) (int, string, []map[string]any) {
-	t.Helper()
-	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
-	javdbHost = srv.URL
-	qbtURLOverride = qbtURL
-	var buf bytes.Buffer
-	logOutput = &buf
-	t.Cleanup(func() {
-		javdbHost = oldHost
-		logOutput = oldOut
-		qbtURLOverride = oldQBT
-	})
-	code := run([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
-		v, ok := env[key]
-		return v, ok
-	})
-	raw := buf.String()
-	return code, raw, parseLogLines(raw)
-}
-
 func requireNoViolations(t *testing.T, f *fakeJavDB) {
 	t.Helper()
 	f.mu.Lock()
@@ -245,16 +214,13 @@ func requireNoViolations(t *testing.T, f *fakeJavDB) {
 func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
 	f, srv := newFakeJavDB(t, "bad-token")
 	f.listsBody = `{"success":0,"action":"JWTVerificationError","message":"token invalid","data":null}`
-	oldBudget := connectBudget
-	connectBudget = 3 * time.Second
-	defer func() { connectBudget = oldBudget }()
 
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "bad-token",
 		"JW_DATABASE_URL": "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
 	}
 	start := time.Now()
-	code, raw, logs := runInProcessWithJavDB(t, srv, validConfig, env)
+	code, raw, logs := runBinaryWithJavDB(t, srv, validConfig, env)
 	elapsed := time.Since(start)
 
 	if code != 1 {
@@ -283,9 +249,6 @@ func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
 
 func TestStartupListIDMissingExitsOneNamingIDAndCount(t *testing.T) {
 	f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4", "R9r77")
-	oldBudget := connectBudget
-	connectBudget = 3 * time.Second
-	defer func() { connectBudget = oldBudget }()
 
 	config := strings.Replace(validConfig, "list_id: k4EVE4", "list_id: missingID", 1)
 	env := map[string]string{
@@ -293,7 +256,7 @@ func TestStartupListIDMissingExitsOneNamingIDAndCount(t *testing.T) {
 		"JW_DATABASE_URL": "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
 	}
 	start := time.Now()
-	code, raw, logs := runInProcessWithJavDB(t, srv, config, env)
+	code, raw, logs := runBinaryWithJavDB(t, srv, config, env)
 	elapsed := time.Since(start)
 
 	if code != 1 {
@@ -345,16 +308,13 @@ func TestStartupJavDBPermanentAndTransientClassification(t *testing.T) {
 			f, srv := newFakeJavDB(t, "token-secret-value")
 			f.listsCode = tc.status
 			f.listsBody = tc.body
-			oldBudget := connectBudget
-			connectBudget = 2 * time.Second
-			defer func() { connectBudget = oldBudget }()
 
 			env := map[string]string{
 				"JW_JAVDB_TOKEN":  "token-secret-value",
 				"JW_DATABASE_URL": "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
 			}
 			start := time.Now()
-			code, raw, logs := runInProcessWithJavDB(t, srv, validConfig, env)
+			code, raw, logs := runBinaryWithJavDB(t, srv, validConfig, env)
 			if code != 1 {
 				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 			}
@@ -379,14 +339,12 @@ func TestStartupJavDBPermanentAndTransientClassification(t *testing.T) {
 
 func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 	f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": testDSN,
 	}
-	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-	}
+	runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, env)
 	requireNoViolations(t, f)
 
 	f.mu.Lock()
@@ -425,7 +383,7 @@ func TestStartupQBTLoginFailureExitsOne(t *testing.T) {
 	}))
 	t.Cleanup(qbtSrv.Close)
 
-	code, raw, logs := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, validConfig, validEnv())
+	code, raw, logs := runBinaryWithJavDBAndQBT(t, srv, qbtSrv.URL, validConfig, validEnv())
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 	}
@@ -446,10 +404,7 @@ func TestStartupQBTLoginUsesConfiguredCredentials(t *testing.T) {
 		"qbt:\n  url: http://qbittorrent.example:8082\n  username: admin\n", 1)
 	env := validEnv()
 	env["JW_QBT_PASSWORD"] = "qbt-secret-value"
-	code, raw, _ := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-	}
+	raw, _ := runBinaryStartupOK(t, srv, qbtSrv.URL, config, env)
 	rec.mu.Lock()
 	form := rec.form
 	rec.mu.Unlock()
@@ -465,14 +420,7 @@ func TestRuntimeServesMetricsOnConfiguredPort(t *testing.T) {
 	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
 	_, qbtSrv := newFakeQBTLoginOK(t)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
-	config := fmt.Sprintf(`javdb:
+	config := `javdb:
   list_id: k4EVE4
 qbt:
   url: http://qbittorrent.example:8082
@@ -480,38 +428,15 @@ loop:
   poll: 0
   subscription: 0
 http:
-  metrics_listen: %q
-`, addr)
-
-	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
-	javdbHost = srv.URL
-	qbtURLOverride = qbtSrv.URL
-	var buf bytes.Buffer
-	logOutput = &buf
-	t.Cleanup(func() {
-		javdbHost = oldHost
-		logOutput = oldOut
-		qbtURLOverride = oldQBT
-	})
-
+  metrics_listen: "127.0.0.1:0"
+`
 	env := validEnv()
-	a, code := startup([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
-		v, ok := env[key]
-		return v, ok
-	})
-	if code != 0 {
-		t.Fatalf("startup code = %d, want 0; output:\n%s", code, buf.String())
-	}
-	rt := newRuntimeApp(a)
-	if err := rt.start(); err != nil {
-		a.store.Close()
-		t.Fatalf("start runtime: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		rt.stop(ctx)
-	})
+	env["JW_JAVDB_HOST"] = srv.URL
+	path := writeConfig(t, editConfig(t, config, map[string]map[string]string{
+		"qbt": {"url": qbtSrv.URL},
+	}))
+	p := startBinary(t, []string{"-config", path}, env)
+	addr := waitForStarted(t, p)
 
 	for _, path := range []string{"/metrics", "/healthz", "/readyz"} {
 		if path == "/metrics" {
@@ -548,31 +473,7 @@ http:
 			t.Errorf("/metrics missing %q", name)
 		}
 	}
-}
-
-func startupForMetricsTest(t *testing.T, config string, env map[string]string) (*app, string) {
-	t.Helper()
-	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-	_, qbtSrv := newFakeQBTLoginOK(t)
-	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
-	javdbHost = srv.URL
-	qbtURLOverride = qbtSrv.URL
-	var buf bytes.Buffer
-	logOutput = &buf
-	t.Cleanup(func() {
-		javdbHost = oldHost
-		logOutput = oldOut
-		qbtURLOverride = oldQBT
-	})
-	a, code := startup([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
-		v, ok := env[key]
-		return v, ok
-	})
-	if code != 0 {
-		t.Fatalf("startup code = %d, want 0; output:\n%s", code, buf.String())
-	}
-	t.Cleanup(a.store.Close)
-	return a, buf.String()
+	p.stop()
 }
 
 func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
@@ -585,12 +486,12 @@ func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a, raw := startupForMetricsTest(t, tc.config, validEnv())
-			if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 0 {
-				t.Errorf("jw_mteam_configured = %v, want 0", got)
+			metricsText, raw, logs := startupBinaryMetrics(t, tc.config, validEnv())
+			if !strings.Contains(metricsText, "jw_mteam_configured 0\n") {
+				t.Errorf("jw_mteam_configured metric missing 0:\n%s", metricsText)
 			}
 			warns := 0
-			for _, line := range parseLogLines(raw) {
+			for _, line := range logs {
 				if line["level"] == "warn" {
 					warns++
 					if !strings.Contains(fmt.Sprint(line["msg"]), "M-Team is not configured") {
@@ -614,17 +515,14 @@ func TestStartupWithMTeamConfiguresMetricAndClient(t *testing.T) {
 `
 	env := validEnv()
 	env["JW_MTEAM_API_KEY"] = "mteam-secret-value"
-	a, raw := startupForMetricsTest(t, config, env)
-	if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 1 {
-		t.Errorf("jw_mteam_configured = %v, want 1", got)
-	}
-	if a.mteam == nil {
-		t.Error("configured startup did not build an M-Team client")
+	metricsText, raw, logs := startupBinaryMetrics(t, config, env)
+	if !strings.Contains(metricsText, "jw_mteam_configured 1\n") {
+		t.Errorf("jw_mteam_configured metric missing 1:\n%s", metricsText)
 	}
 	if strings.Contains(raw, "mteam-secret-value") {
 		t.Errorf("M-Team api key leaked into startup logs:\n%s", raw)
 	}
-	for _, line := range parseLogLines(raw) {
+	for _, line := range logs {
 		if line["level"] == "warn" {
 			t.Errorf("unexpected warn with M-Team configured: %v", line)
 		}

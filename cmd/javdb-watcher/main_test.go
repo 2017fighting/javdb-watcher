@@ -1,23 +1,28 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"gopkg.in/yaml.v3"
 
 	"github.com/2017fighting/javdb-watcher/internal/storetest"
 )
@@ -63,33 +68,304 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
+func binaryEnv(env map[string]string) []string {
+	out := []string{"PATH=" + os.Getenv("PATH")}
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func cloneEnv(env map[string]string) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
 func runBinary(t *testing.T, configPath string, env map[string]string) (int, string, []map[string]any) {
 	t.Helper()
 	cmd := exec.Command(binaryPath, "-config", configPath)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = binaryEnv(env)
 	out, err := cmd.CombinedOutput()
-	code := 0
-	if err != nil {
-		exitErr, ok := err.(*exec.ExitError)
-		if !ok {
-			t.Fatalf("run binary: %v", err)
-		}
-		code = exitErr.ExitCode()
+	code := exitCodeOf(err)
+	if err != nil && code < 0 {
+		t.Fatalf("run binary: %v", err)
 	}
-	var logs []map[string]any
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
+	return code, string(out), parseLogLines(string(out))
+}
+
+func exitCodeOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+type binaryProcess struct {
+	t       *testing.T
+	cmd     *exec.Cmd
+	out     *lockedBuffer
+	done    chan struct{}
+	mu      sync.Mutex
+	waitErr error
+}
+
+func startBinary(t *testing.T, args []string, env map[string]string) *binaryProcess {
+	t.Helper()
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = binaryEnv(env)
+	out := &lockedBuffer{}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start binary: %v", err)
+	}
+	p := &binaryProcess{t: t, cmd: cmd, out: out, done: make(chan struct{})}
+	go func() {
+		err := cmd.Wait()
+		p.mu.Lock()
+		p.waitErr = err
+		p.mu.Unlock()
+		close(p.done)
+	}()
+	t.Cleanup(func() {
+		if !p.alive() {
+			return
 		}
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(line), &obj); err == nil {
-			logs = append(logs, obj)
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+			_ = p.cmd.Process.Kill()
+			<-p.done
+		}
+	})
+	return p
+}
+
+func (p *binaryProcess) alive() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *binaryProcess) waitExit(timeout time.Duration) (int, string) {
+	p.t.Helper()
+	select {
+	case <-p.done:
+	case <-time.After(timeout):
+		_ = p.cmd.Process.Kill()
+		<-p.done
+		p.t.Fatalf("binary did not exit within %s; output:\n%s", timeout, p.out.String())
+	}
+	p.mu.Lock()
+	err := p.waitErr
+	p.mu.Unlock()
+	return exitCodeOf(err), p.out.String()
+}
+
+func (p *binaryProcess) stop() string {
+	p.t.Helper()
+	if p.alive() {
+		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			p.t.Fatalf("signal binary: %v", err)
 		}
 	}
-	return code, string(out), logs
+	code, raw := p.waitExit(5 * time.Second)
+	if code != 0 {
+		p.t.Fatalf("binary exit code after SIGTERM = %d, want 0; output:\n%s", code, raw)
+	}
+	return raw
+}
+
+func waitFor(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if fn() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		<-ticker.C
+	}
+}
+
+func waitForStarted(t *testing.T, p *binaryProcess) string {
+	t.Helper()
+	var addr string
+	waitFor(t, 10*time.Second, "binary startup", func() bool {
+		if !p.alive() {
+			code, raw := p.waitExit(time.Second)
+			t.Fatalf("binary exited before startup completed (code %d):\n%s", code, raw)
+		}
+		for _, log := range parseLogLines(p.out.String()) {
+			if log["msg"] == "javdb-watcher started" {
+				addr, _ = log["metrics_listen"].(string)
+				return true
+			}
+		}
+		return false
+	})
+	if addr == "" {
+		t.Fatalf("started log missing metrics_listen; output:\n%s", p.out.String())
+	}
+	return addr
+}
+
+func waitForMetrics(t *testing.T, addr string, desc string, cond func(string) bool) string {
+	t.Helper()
+	var lastBody string
+	var lastErr error
+	deadline := time.Now().Add(10 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		resp, err := http.Get("http://" + addr + "/metrics")
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr == nil {
+				lastBody = string(body)
+				if cond(lastBody) {
+					return lastBody
+				}
+			}
+			lastErr = readErr
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; last error: %v; last metrics:\n%s", desc, lastErr, lastBody)
+		}
+		<-ticker.C
+	}
+}
+
+func ensureConfigMapping(root *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == key {
+			n := root.Content[i+1]
+			if n.Kind != yaml.MappingNode {
+				n.Kind = yaml.MappingNode
+				n.Tag = "!!map"
+				n.Value = ""
+				n.Content = nil
+			}
+			return n
+		}
+	}
+	section := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, section)
+	return section
+}
+
+func setConfigScalar(section *yaml.Node, key, value string) {
+	for i := 0; i+1 < len(section.Content); i += 2 {
+		if section.Content[i].Value == key {
+			n := section.Content[i+1]
+			n.Kind = yaml.ScalarNode
+			n.Tag = "!!str"
+			n.Value = value
+			n.Content = nil
+			n.Style = 0
+			return
+		}
+	}
+	section.Content = append(section.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value},
+	)
+}
+
+func editConfig(t *testing.T, content string, edits map[string]map[string]string) string {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
+		t.Fatalf("parse config for rewrite: %v\n%s", err, content)
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		t.Fatalf("config root is not a mapping:\n%s", content)
+	}
+	for section, values := range edits {
+		sec := ensureConfigMapping(doc.Content[0], section)
+		for key, value := range values {
+			setConfigScalar(sec, key, value)
+		}
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		t.Fatalf("encode rewritten config: %v", err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatalf("close rewritten config encoder: %v", err)
+	}
+	return buf.String()
+}
+
+func startupConfig(t *testing.T, content, qbtURL string) string {
+	t.Helper()
+	edits := map[string]map[string]string{
+		"loop": {"poll": "0", "subscription": "0"},
+		"http": {"metrics_listen": "127.0.0.1:0"},
+	}
+	if qbtURL != "" {
+		edits["qbt"] = map[string]string{"url": qbtURL}
+	}
+	return editConfig(t, content, edits)
+}
+
+func runBinaryWithJavDB(t *testing.T, srv *httptest.Server, config string, env map[string]string) (int, string, []map[string]any) {
+	t.Helper()
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	return runBinaryWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
+}
+
+func runBinaryWithJavDBAndQBT(t *testing.T, srv *httptest.Server, qbtURL, config string, env map[string]string) (int, string, []map[string]any) {
+	t.Helper()
+	envCopy := cloneEnv(env)
+	envCopy["JW_JAVDB_HOST"] = srv.URL
+	path := writeConfig(t, startupConfig(t, config, qbtURL))
+	return runBinary(t, path, envCopy)
+}
+
+func runBinaryStartupOK(t *testing.T, srv *httptest.Server, qbtURL, config string, env map[string]string) (string, []map[string]any) {
+	t.Helper()
+	envCopy := cloneEnv(env)
+	envCopy["JW_JAVDB_HOST"] = srv.URL
+	path := writeConfig(t, startupConfig(t, config, qbtURL))
+	p := startBinary(t, []string{"-config", path}, envCopy)
+	waitForStarted(t, p)
+	raw := p.stop()
+	return raw, parseLogLines(raw)
+}
+
+func startupBinaryMetrics(t *testing.T, config string, env map[string]string) (string, string, []map[string]any) {
+	t.Helper()
+	_, javdbSrv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	envCopy := cloneEnv(env)
+	envCopy["JW_JAVDB_HOST"] = javdbSrv.URL
+	path := writeConfig(t, startupConfig(t, config, qbtSrv.URL))
+	p := startBinary(t, []string{"-config", path}, envCopy)
+	addr := waitForStarted(t, p)
+	metricsText := scrapeMetrics(t, addr)
+	raw := p.stop()
+	return metricsText, raw, parseLogLines(raw)
 }
 
 func validEnv() map[string]string {
@@ -622,11 +898,9 @@ log:
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.valid {
 				f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4", "a", strings.Repeat("a", 32))
-				code, raw, logs := runInProcessWithJavDB(t, srv, tc.config, validEnv())
+				_, qbtSrv := newFakeQBTLoginOK(t)
+				raw, logs := runBinaryStartupOK(t, srv, qbtSrv.URL, tc.config, validEnv())
 				requireNoViolations(t, f)
-				if code != 0 {
-					t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-				}
 				for _, log := range logs {
 					if log["level"] == "error" {
 						t.Errorf("unexpected error log: %v\noutput:\n%s", log, raw)
@@ -651,10 +925,8 @@ log:
 func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 	t.Run("default json", func(t *testing.T) {
 		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-		code, raw, logs := runInProcessWithJavDB(t, srv, validConfig, validEnv())
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-		}
+		_, qbtSrv := newFakeQBTLoginOK(t)
+		raw, logs := runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, validEnv())
 		found := false
 		for _, log := range logs {
 			if log["msg"] == "configuration loaded" && log["log_format"] == "json" {
@@ -671,10 +943,8 @@ func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
   format: text
 `
 		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-		code, raw, _ := runInProcessWithJavDB(t, srv, config, validEnv())
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-		}
+		_, qbtSrv := newFakeQBTLoginOK(t)
+		raw, _ := runBinaryStartupOK(t, srv, qbtSrv.URL, config, validEnv())
 		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
 			t.Fatalf("text format logged JSON:\n%s", raw)
 		}
@@ -724,10 +994,8 @@ func TestSecretsNeverAppearInLogs(t *testing.T) {
 
 	t.Run("successful startup", func(t *testing.T) {
 		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-		code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
-		}
+		_, qbtSrv := newFakeQBTLoginOK(t)
+		raw, _ := runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, env)
 		for _, secret := range secrets {
 			if strings.Contains(raw, secret) {
 				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
@@ -753,20 +1021,13 @@ func TestSecretsNeverAppearInLogs(t *testing.T) {
 	})
 }
 
-func quietLogger() *slog.Logger {
-	return slog.New(slog.NewJSONHandler(io.Discard, nil))
-}
-
 func TestRunUnreachableExitsOneAfterBudget(t *testing.T) {
-	old := connectBudget
-	connectBudget = 250 * time.Millisecond
-	defer func() { connectBudget = old }()
-
 	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
 	start := time.Now()
-	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, map[string]string{
-		"JW_JAVDB_TOKEN":  "token-secret-value",
-		"JW_DATABASE_URL": "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
+	code, raw, _ := runBinaryWithJavDB(t, srv, validConfig, map[string]string{
+		"JW_JAVDB_TOKEN":             "token-secret-value",
+		"JW_DATABASE_URL":            "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
+		"JW_DATABASE_CONNECT_BUDGET": "250ms",
 	})
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
@@ -777,14 +1038,11 @@ func TestRunUnreachableExitsOneAfterBudget(t *testing.T) {
 }
 
 func TestRunSuccessReturnsZero(t *testing.T) {
-	old := connectBudget
-	connectBudget = 5 * time.Second
-	defer func() { connectBudget = old }()
-
 	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, validEnv())
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	raw, _ := runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, validEnv())
+	if strings.TrimSpace(raw) == "" {
+		t.Fatal("binary produced no output")
 	}
 }
 
@@ -799,7 +1057,7 @@ func TestRunMigrationFailureExitsOneWithoutRetry(t *testing.T) {
 	}
 	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
 	start := time.Now()
-	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
+	code, raw, _ := runBinaryWithJavDB(t, srv, validConfig, env)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 	}
@@ -808,7 +1066,7 @@ func TestRunMigrationFailureExitsOneWithoutRetry(t *testing.T) {
 	}
 }
 
-func startDelayedProxy(t *testing.T, target string) (addr string, release func()) {
+func startDelayedProxy(t *testing.T, target string) (addr string, release func(), attempted <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -816,6 +1074,8 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	var ready atomic.Bool
+	attemptedCh := make(chan struct{})
+	var attemptOnce sync.Once
 	release = func() { ready.Store(true) }
 	go func() {
 		for {
@@ -824,6 +1084,7 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 				return
 			}
 			if !ready.Load() {
+				attemptOnce.Do(func() { close(attemptedCh) })
 				_ = conn.Close()
 				continue
 			}
@@ -839,7 +1100,7 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 			}(conn)
 		}
 	}()
-	return ln.Addr().String(), release
+	return ln.Addr().String(), release, attemptedCh
 }
 
 func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
@@ -849,7 +1110,7 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := net.JoinHostPort(baseCfg.ConnConfig.Host, strconv.Itoa(int(baseCfg.ConnConfig.Port)))
-	proxyAddr, release := startDelayedProxy(t, target)
+	proxyAddr, release, attempted := startDelayedProxy(t, target)
 
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -858,20 +1119,25 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 	u.Host = proxyAddr
 	proxyDSN := u.String()
 
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		release()
-	}()
-
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": proxyDSN,
+		"JW_JAVDB_HOST":   srv.URL,
 	}
-	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
-	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+	path := writeConfig(t, startupConfig(t, validConfig, qbtSrv.URL))
+	p := startBinary(t, []string{"-config", path}, env)
+
+	select {
+	case <-attempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("binary never attempted Postgres startup connection")
 	}
+	release()
+	waitForStarted(t, p)
+	raw := p.stop()
+	_ = raw
 	var exists bool
 	if err := admin.QueryRow(context.Background(), `
 		SELECT EXISTS (
