@@ -109,8 +109,16 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 	rec := f.record(r)
 	switch {
 	case r.URL.Path == "/api/v2/devices":
+		if got := r.Header.Get("authorization"); got != "" {
+			http.Error(w, "device registration carried authorization "+got, http.StatusBadRequest)
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"device_id":"fake-device","device_secret":"fake-secret"}}`))
 	case r.URL.Path == "/api/v1/movies/tags":
+		if got := r.Header.Get("authorization"); got != "" {
+			http.Error(w, "list-items read carried authorization "+got, http.StatusBadRequest)
+			return
+		}
 		q := rec.form
 		if rec.query != "" {
 			q, _ = url.ParseQuery(rec.query)
@@ -136,6 +144,10 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movies": movies}})
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/lists/") && strings.HasSuffix(r.URL.Path, "/movie_actions"):
+		if got := r.Header.Get("authorization"); got != "Bearer "+testToken {
+			http.Error(w, "missing token", http.StatusUnauthorized)
+			return
+		}
 		f.mu.Lock()
 		fail := f.removeFailures > 0
 		if fail {

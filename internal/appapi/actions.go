@@ -46,8 +46,8 @@ func (c *Client) SetListMembership(ctx context.Context, listID, movieID string, 
 		"name":     {string(action)},
 		"movie_id": {movieID},
 	}
-	if err := c.PostFormJSON(ctx,
-		"/api/v1/lists/"+url.PathEscape(listID)+"/movie_actions", form, nil); err != nil {
+	if err := c.postFormJSON(ctx,
+		"/api/v1/lists/"+url.PathEscape(listID)+"/movie_actions", form, nil, true); err != nil {
 		return fmt.Errorf("清单 %s %s movie %s: %w", listID, action, movieID, err)
 	}
 	return nil
