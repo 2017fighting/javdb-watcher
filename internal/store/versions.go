@@ -79,6 +79,18 @@ func (s *Store) ListVersionsPendingListRemoval(ctx context.Context) ([]Version, 
 	`)
 }
 
+// ListDueListRemovals returns handed-off list versions whose pending removal
+// is due at now. A pending version never qualifies even if its flag was set
+// by mistake: deletion always follows a successful handoff.
+func (s *Store) ListDueListRemovals(ctx context.Context, now time.Time) ([]Version, error) {
+	return s.queryVersions(ctx, `
+		SELECT `+versionColumns+` FROM version
+		WHERE list_removal_pending AND state = 'handed_off'
+			AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
+		ORDER BY created_at, infohash
+	`, now)
+}
+
 func (s *Store) queryVersions(ctx context.Context, query string, args ...any) ([]Version, error) {
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -97,6 +109,9 @@ func (s *Store) queryVersions(ctx context.Context, query string, args ...any) ([
 	return versions, rows.Err()
 }
 
+// UpdateVersionHandedOff marks a version handed off. listRemovalPending is
+// true only for want-list handoffs; subscription handoffs pass false so they
+// never produce a list removal.
 func (s *Store) UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (Version, error) {
 	v, err := scanVersion(s.pool.QueryRow(ctx, `
 		UPDATE version
@@ -149,10 +164,27 @@ func (s *Store) RecordVersionTransientError(ctx context.Context, infohash, lastE
 	return v, nil
 }
 
+func (s *Store) RecordListRemovalFailure(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (Version, error) {
+	v, err := scanVersion(s.pool.QueryRow(ctx, `
+		UPDATE version
+		SET attempts = attempts + 1, last_error = $2, next_attempt_at = $3, updated_at = now()
+		WHERE infohash = $1 AND list_removal_pending AND state = 'handed_off'
+		RETURNING `+versionColumns,
+		infohash, lastError, nextAttemptAt,
+	))
+	if errors.Is(err, ErrNotFound) {
+		return Version{}, ErrNotFound
+	}
+	if err != nil {
+		return Version{}, fmt.Errorf("record list removal failure: %w", err)
+	}
+	return v, nil
+}
+
 func (s *Store) ClearVersionListRemoval(ctx context.Context, infohash string) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE version
-		SET list_removal_pending = false, updated_at = now()
+		SET list_removal_pending = false, next_attempt_at = NULL, updated_at = now()
 		WHERE infohash = $1
 	`, infohash)
 	if err != nil {

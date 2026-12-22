@@ -945,6 +945,7 @@ func TestListRemovalFailureRetriesUnlimitedWithCappedBackoff(t *testing.T) {
 	}
 
 	// Still retries after far more failures than a normal retry cap.
+	fx.javdb.setRemoveFailures(1)
 	fx.setNow(now)
 	if err := fx.loop.Round(ctx); err != nil {
 		t.Fatalf("final Round: %v", err)
