@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/store"
@@ -240,5 +241,153 @@ func TestPollPrefersMTeamTorrentAndAddsItViaMultipart(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
 		t.Errorf("handoffs_total = %v, want 1", got)
+	}
+}
+
+func assertJavDBFallback(t *testing.T, fx *fixture, hash, number string, mteamCalls int) {
+	t.Helper()
+	if fx.mteam != nil {
+		if got := len(fx.mteam.allRequests()); got != mteamCalls {
+			t.Errorf("M-Team requests = %d, want %d", got, mteamCalls)
+		}
+	}
+	v, err := fx.store.VersionByMovieID(context.Background(), "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if v.Infohash != hash {
+		t.Errorf("infohash = %q, want JavDB magnet %q", v.Infohash, hash)
+	}
+	if v.Source != store.SourceJavDBMagnet {
+		t.Errorf("source = %q, want %q", v.Source, store.SourceJavDBMagnet)
+	}
+	if v.Payload != nil {
+		t.Errorf("payload = %v, want NULL after fallback", v.Payload)
+	}
+	if v.State != store.StateHandedOff || !v.ListRemovalPending {
+		t.Errorf("state/removal = %q/%v, want handed_off/true", v.State, v.ListRemovalPending)
+	}
+	adds := addRequests(fx)
+	if len(adds) != 1 {
+		t.Fatalf("qbt add requests = %d, want 1", len(adds))
+	}
+	add := adds[0]
+	if ct := add.header.Get("Content-Type"); ct != "application/x-www-form-urlencoded" {
+		t.Errorf("fallback add content-type = %q, want urlencoded", ct)
+	}
+	if add.multipart != nil {
+		t.Error("fallback add should not be multipart")
+	}
+	if got := add.form.Get("urls"); got != appapi.MagnetLink(hash, number) {
+		t.Errorf("fallback urls = %q, want %q", got, appapi.MagnetLink(hash, number))
+	}
+	if got := add.form.Get("category"); got != "jav" {
+		t.Errorf("fallback category = %q, want jav", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
+		t.Errorf("handoffs_total = %v, want 1", got)
+	}
+}
+
+func TestPollUsesJavDBMagnetWhenMTeamIsUnconfigured(t *testing.T) {
+	fx := newFixture(t, 10)
+	fx.javdb.setItems([]map[string]string{{"id": "movieA", "number": "SSIS-001"}}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 6144, "2026-12-22"))
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	assertJavDBFallback(t, fx, hashA, "SSIS-001", 0)
+	for _, result := range []string{"ok", "transient", "permanent"} {
+		if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("mteam", result)); got != 0 {
+			t.Errorf("mteam %s requests = %v, want 0", result, got)
+		}
+	}
+}
+
+func TestPollFallsBackToJavDBMagnetWhenMTeamHasNoHit(t *testing.T) {
+	fx := newFixture(t, 10)
+	fm := fx.enableMTeam(t)
+	fm.setEmptySearch()
+	fx.javdb.setItems([]map[string]string{{"id": "movieA", "number": "MIDA-821"}}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 6144, "2026-12-22"))
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	assertJavDBFallback(t, fx, hashA, "MIDA-821", 1)
+	if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("mteam", "ok")); got != 1 {
+		t.Errorf("mteam ok = %v, want 1 (search succeeded, no hits)", got)
+	}
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "error" || line["level"] == "warn" {
+			t.Errorf("unexpected %s log on M-Team no-hit fallback: %v", line["level"], line)
+		}
+	}
+}
+
+func TestPollFallsBackToJavDBMagnetWhenMTeamFails(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(fm *fakePollMTeam)
+		wantCalls  int
+		wantOk     float64
+		wantTrans  float64
+		wantPerman float64
+	}{
+		{
+			name: "invalid key is permanent",
+			setup: func(fm *fakePollMTeam) {
+				fm.setSearchFailure(http.StatusOK, `{"code":"1","message":"key無效","data":null}`)
+			},
+			wantCalls:  1,
+			wantPerman: 1,
+		},
+		{
+			name: "search server error is transient",
+			setup: func(fm *fakePollMTeam) {
+				fm.setSearchFailure(http.StatusInternalServerError, "upstream down")
+			},
+			wantCalls: 1,
+			wantTrans: 1,
+		},
+		{
+			name: "torrent token failure is transient",
+			setup: func(fm *fakePollMTeam) {
+				fm.setTokenFailure(http.StatusBadGateway, "cdn down")
+			},
+			wantCalls: 2,
+			wantOk:    1,
+			wantTrans: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t, 10)
+			fm := fx.enableMTeam(t)
+			tc.setup(fm)
+			fx.javdb.setItems([]map[string]string{{"id": "movieA", "number": "SSIS-001"}}, []map[string]string{})
+			fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 6144, "2026-12-22"))
+
+			if err := fx.loop.Round(context.Background()); err != nil {
+				t.Fatalf("Round: %v (M-Team failure must fall back in the same round)", err)
+			}
+			assertJavDBFallback(t, fx, hashA, "SSIS-001", tc.wantCalls)
+			if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("mteam", "ok")); got != tc.wantOk {
+				t.Errorf("mteam ok = %v, want %v", got, tc.wantOk)
+			}
+			if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("mteam", "transient")); got != tc.wantTrans {
+				t.Errorf("mteam transient = %v, want %v", got, tc.wantTrans)
+			}
+			if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("mteam", "permanent")); got != tc.wantPerman {
+				t.Errorf("mteam permanent = %v, want %v", got, tc.wantPerman)
+			}
+			for _, line := range fx.logLines(t) {
+				if line["level"] == "error" || line["level"] == "warn" {
+					t.Errorf("unexpected %s log on M-Team fallback: %v", line["level"], line)
+				}
+			}
+		})
 	}
 }
