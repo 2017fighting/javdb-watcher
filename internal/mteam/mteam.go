@@ -5,6 +5,7 @@ package mteam
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -73,8 +74,24 @@ func (i *Integration) Resolve(ctx context.Context, number string) (Torrent, erro
 	if err != nil {
 		return Torrent{}, err
 	}
-	if _, ok := SelectHit(hits); !ok {
+	chosen, ok := SelectHit(hits)
+	if !ok {
 		return Torrent{}, NotFoundError{Number: number}
 	}
-	return Torrent{}, protocolError("download", "download is not implemented yet", nil)
+	raw, err := c.download(ctx, chosen.ID)
+	if err != nil {
+		return Torrent{}, err
+	}
+	infohash, err := Infohash(raw)
+	if err != nil {
+		return Torrent{}, protocolError("download", fmt.Sprintf("取回的种子不能用（id=%s）: %v", chosen.ID, err), err)
+	}
+	return Torrent{
+		ID:        chosen.ID,
+		Name:      chosen.Name,
+		Infohash:  infohash,
+		Label:     chosen.Label(),
+		SizeBytes: chosen.SizeBytes,
+		Bytes:     raw,
+	}, nil
 }

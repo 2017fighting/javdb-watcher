@@ -79,6 +79,62 @@ func (c *client) search(ctx context.Context, keyword string, pageSize int) ([]Hi
 	return hits, nil
 }
 
+func (c *client) download(ctx context.Context, id string) ([]byte, error) {
+	form := url.Values{"id": {id}}
+	var link string
+	if err := c.do(ctx, "/api/torrent/genDlToken",
+		"application/x-www-form-urlencoded", strings.NewReader(form.Encode()), &link); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(link) == "" {
+		return nil, protocolError("genDlToken", "genDlToken 没有给出下载链接", nil)
+	}
+	return c.fetch(ctx, link)
+}
+
+func (c *client) fetch(ctx context.Context, rawURL string) ([]byte, error) {
+	raw, err := c.fetchOnce(ctx, rawURL)
+	c.observe(err)
+	return raw, err
+}
+
+func (c *client) fetchOnce(ctx context.Context, rawURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, protocolError("download", "构造取种子的请求失败: "+err.Error(), err)
+	}
+	c.setHeaders(req, "")
+	stripCredentialFor(req, c.apiHost())
+
+	resp, err := c.cdnClient().Do(req)
+	if err != nil {
+		return nil, transportError("download", ctx.Err(), err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return nil, networkError("download", fmt.Sprintf("取种子回 HTTP %d", resp.StatusCode), nil)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, protocolError("download",
+			fmt.Sprintf("取种子回 HTTP %d（下载链接可能已过期：它只有约 5 分钟时效）", resp.StatusCode), nil)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return nil, transportError("download", ctx.Err(), err)
+	}
+	if len(raw) == 0 {
+		return nil, protocolError("download", "取种子失败：M-Team 返回了空响应", nil)
+	}
+	if raw[0] == '{' {
+		if err := classifyEnvelope(raw, "download"); err != nil {
+			return nil, err
+		}
+		return nil, protocolError("download", "取种子失败：M-Team 返回了 JSON 而不是种子: "+preview(raw), nil)
+	}
+	return raw, nil
+}
+
 func (c *client) do(ctx context.Context, path, contentType string, body io.Reader, out any) error {
 	err := c.post(ctx, path, contentType, body, out)
 	c.observe(err)
@@ -196,6 +252,18 @@ func stripCredentialFor(req *http.Request, apiHost string) {
 func (c *client) apiClient() *http.Client {
 	cp := c.baseClient()
 	cp.CheckRedirect = noRedirect
+	return cp
+}
+
+func (c *client) cdnClient() *http.Client {
+	cp := c.baseClient()
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return fmt.Errorf("下载链接重定向超过 %d 跳", maxRedirects)
+		}
+		stripCredentialFor(req, c.apiHost())
+		return nil
+	}
 	return cp
 }
 
