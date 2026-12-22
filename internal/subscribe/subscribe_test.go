@@ -427,3 +427,124 @@ func TestSubscriptionRoundWritesFloorBeforeFetchAndDisablesRemovedYAML(t *testin
 		t.Errorf("actorA work pages total = %d, want 6 (3 per round)", got)
 	}
 }
+
+func TestSubscriptionRoundFiltersByFloorAndExistingRecordsAndRechecksNoMagnet(t *testing.T) {
+	ctx := context.Background()
+	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	sub, err := fx.store.UpsertSubscription(ctx, "actorA", "A",
+		time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "taskOnly", "TSK-001", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "verExisting", "VER-001", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.CreateVersion(ctx, store.Version{
+		Infohash: hashB,
+		MovieID:  "verExisting",
+		Source:   store.SourceJavDBMagnet,
+		State:    store.StateFailed,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fx.javdb.setActorPages("actorA",
+		[]map[string]string{
+			{"id": "old", "number": "OLD-001", "release_date": "2026-12-19"},
+			{"id": "taskOnly", "number": "TSK-001", "release_date": "2026-12-22"},
+			{"id": "verExisting", "number": "VER-001", "release_date": "2026-12-22"},
+			{"id": "floorDay", "number": "FLR-001", "release_date": "2026-12-20"},
+		},
+		[]map[string]string{
+			{"id": "newMovie", "number": "NEW-001", "release_date": "2026-12-22"},
+		},
+		[]map[string]string{
+			{"id": "page3Movie", "number": "P3-001", "release_date": "2026-12-21"},
+		},
+		[]map[string]string{
+			{"id": "page4Movie", "number": "P4-001", "release_date": "2026-12-23"},
+		},
+	)
+	hashC := strings.Repeat("c", 40)
+	fx.javdb.setMagnets("newMovie", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("old", validMagnet(strings.Repeat("d", 40), true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("taskOnly", validMagnet(strings.Repeat("e", 40), true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("verExisting", validMagnet(strings.Repeat("f", 40), true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("page4Movie", validMagnet(hashC, true, true, 100, "2026-12-22"))
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 1: %v", err)
+	}
+	if got := strings.Join(fx.worksCalls()["actorA"], ","); got != "1,2,3" {
+		t.Fatalf("work pages = %q, want 1,2,3 (fixed three pages)", got)
+	}
+	magnets := fx.magnetCalls()
+	for _, id := range []string{"old", "taskOnly", "verExisting", "page4Movie"} {
+		if got := magnets[id]; got != 0 {
+			t.Errorf("magnets for %s = %d, want 0 (filtered before magnet fetch)", id, got)
+		}
+	}
+	for _, id := range []string{"old", "page4Movie"} {
+		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s task err = %v, want ErrNotFound", id, err)
+		}
+	}
+	if got, err := fx.store.GetTask(ctx, "taskOnly"); err != nil {
+		t.Fatal(err)
+	} else if got.SubscriptionID != nil {
+		t.Errorf("taskOnly changed: %+v", got)
+	}
+	if _, err := fx.store.VersionByMovieID(ctx, "taskOnly"); err != store.ErrNotFound {
+		t.Errorf("taskOnly version err = %v, want ErrNotFound", err)
+	}
+	if v, err := fx.store.VersionByMovieID(ctx, "verExisting"); err != nil {
+		t.Fatal(err)
+	} else if v.Infohash != hashB || v.State != store.StateFailed {
+		t.Errorf("verExisting changed: %+v", v)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "newMovie")
+	if err != nil {
+		t.Fatalf("newMovie version: %v", err)
+	}
+	if v.Infohash != hashA || v.State != store.StateHandedOff || v.ListRemovalPending || v.Source != store.SourceJavDBMagnet {
+		t.Errorf("newMovie version = %+v, want handed_off javdb_magnet without removal flag", v)
+	}
+	if got, err := fx.store.GetTask(ctx, "newMovie"); err != nil {
+		t.Fatal(err)
+	} else if got.SubscriptionID == nil || *got.SubscriptionID != sub.ID {
+		t.Errorf("newMovie task subscription_id = %v, want %d", got.SubscriptionID, sub.ID)
+	}
+	for _, id := range []string{"floorDay", "page3Movie"} {
+		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s task err = %v, want ErrNotFound (no magnet writes no row)", id, err)
+		}
+		if _, err := fx.store.VersionByMovieID(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s version err = %v, want ErrNotFound", id, err)
+		}
+		if got := magnets[id]; got != 1 {
+			t.Errorf("round 1 magnets for %s = %d, want 1", id, got)
+		}
+	}
+
+	// Round 2: already handed-off movie is not fetched again; no-magnet works
+	// still have zero rows and are rechecked.
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 2: %v", err)
+	}
+	magnets = fx.magnetCalls()
+	if got := magnets["newMovie"]; got != 1 {
+		t.Errorf("newMovie magnet calls = %d after two rounds, want 1", got)
+	}
+	for _, id := range []string{"floorDay", "page3Movie"} {
+		if got := magnets[id]; got != 2 {
+			t.Errorf("%s magnet calls = %d after two rounds, want 2", id, got)
+		}
+		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s task exists after round 2", id)
+		}
+	}
+}
