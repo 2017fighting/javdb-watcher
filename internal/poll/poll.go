@@ -258,6 +258,29 @@ func (l *Loop) retryDueVersions(ctx context.Context, handedOff *int) error {
 		if task.SubscriptionID != nil {
 			continue
 		}
+		if v.Source == store.SourceJavDBMagnet {
+			magnets, err := l.javdb.Magnets(ctx, v.MovieID)
+			if err != nil {
+				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				l.logger.Error("poll re-read magnets for retry failed",
+					"loop", loopName,
+					"movie_id", v.MovieID,
+					"number", task.Number,
+					"infohash", v.Infohash,
+					"error_code", appapi.Classify(err),
+					"error", err.Error(),
+				)
+				return fmt.Errorf("poll retry magnets %s: %w", v.MovieID, err)
+			}
+			l.metrics.RecordUpstream("javdb", "ok")
+			if !hasMagnetHash(magnets, v.Infohash) {
+				reason := fmt.Sprintf("magnet %s no longer present upstream", v.Infohash)
+				if err := l.markVersionFailed(ctx, v, task.Number, reason); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		handed, err := l.handoffVersion(ctx, v, task.Number)
 		if err != nil {
 			return err
@@ -378,6 +401,15 @@ func (l *Loop) markVersionFailed(ctx context.Context, v store.Version, number, r
 		"error", reason,
 	)
 	return nil
+}
+
+func hasMagnetHash(magnets []appapi.Magnet, hash string) bool {
+	for _, m := range magnets {
+		if m.Hash == hash {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, error) {
