@@ -19,6 +19,9 @@ import (
 
 const (
 	loopName = "poll"
+
+	retryBaseDelay = time.Minute
+	retryMaxDelay  = 30 * time.Minute
 )
 
 // JavDB is the upstream surface a poll round needs.
@@ -47,6 +50,10 @@ type Store interface {
 	CreateTaskIfAbsent(ctx context.Context, movieID, number string, subscriptionID *int64) (store.Task, bool, error)
 	CreateVersion(ctx context.Context, v store.Version) (store.Version, error)
 	UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (store.Version, error)
+	RecordVersionTransientError(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
+	UpdateVersionFailed(ctx context.Context, infohash, lastError string) (store.Version, error)
+	ListDuePendingVersions(ctx context.Context, now time.Time) ([]store.Version, error)
+	GetTask(ctx context.Context, movieID string) (store.Task, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
 	CountListRemovalsPending(ctx context.Context) (int, error)
 	ListDueListRemovals(ctx context.Context, now time.Time) ([]store.Version, error)
@@ -108,10 +115,9 @@ func New(opts Options) *Loop {
 	return l
 }
 
-// Round runs one poll round: first process due list removals left by earlier
-// handoffs, then read every list page until empty, resolve each item without a
-// version record, persist pending before adding, mark handed off on success,
-// then emit one info summary.
+// Round runs one poll round: read every list page until empty, resolve each
+// item without a version record, persist pending before adding, mark handed
+// off on success, then emit one info summary.
 func (l *Loop) Round(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
@@ -138,6 +144,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	seen := len(items)
 	handedOff := 0
 	waitingForMagnet := 0
+	if err := l.retryDueVersions(ctx, &handedOff); err != nil {
+		return err
+	}
 	for _, item := range items {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
@@ -222,10 +231,12 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			return fmt.Errorf("poll persist task %s: %w", item.MovieID, err)
 		}
 		version, err := l.store.CreateVersion(ctx, store.Version{
-			Infohash: infohash,
-			MovieID:  item.MovieID,
-			Source:   source,
-			Payload:  payload,
+			Infohash:  infohash,
+			MovieID:   item.MovieID,
+			Source:    source,
+			Payload:   payload,
+			CreatedAt: l.nowFn(),
+			UpdatedAt: l.nowFn(),
 		})
 		if err != nil {
 			l.logger.Error("poll persist pending version failed",
@@ -244,47 +255,13 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			"source", version.Source,
 		)
 
-		alreadyExists, err := l.ensureAdded(ctx, infohash, item.Number, source, payload)
+		handed, err := l.handoffVersion(ctx, version, item.Number)
 		if err != nil {
-			l.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
-			l.logger.Error("poll add to qbittorrent failed",
-				"loop", loopName,
-				"movie_id", item.MovieID,
-				"number", item.Number,
-				"infohash", infohash,
-				"category", l.category,
-				"error", err.Error(),
-			)
-			return fmt.Errorf("poll add %s: %w", infohash, err)
+			return fmt.Errorf("poll handoff %s: %w", version.Infohash, err)
 		}
-		if alreadyExists {
-			l.logger.Info("poll infohash already in qbittorrent",
-				"loop", loopName,
-				"movie_id", item.MovieID,
-				"number", item.Number,
-				"infohash", infohash,
-			)
+		if handed {
+			handedOff++
 		}
-
-		if _, err := l.store.UpdateVersionHandedOff(ctx, version.Infohash, true); err != nil {
-			l.logger.Error("poll mark version handed off failed",
-				"loop", loopName,
-				"movie_id", item.MovieID,
-				"infohash", version.Infohash,
-				"error", err.Error(),
-			)
-			return fmt.Errorf("poll mark handed off %s: %w", version.Infohash, err)
-		}
-		l.metrics.IncHandoff(loopName)
-		handedOff++
-		l.logger.Debug("poll item handed off",
-			"loop", loopName,
-			"movie_id", item.MovieID,
-			"number", item.Number,
-			"infohash", version.Infohash,
-			"source", version.Source,
-			"category", l.category,
-		)
 	}
 
 	l.metrics.SetListWaiting(waitingForMagnet)
@@ -296,6 +273,183 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		"waiting_for_magnet", waitingForMagnet,
 	)
 	return nil
+}
+
+func (l *Loop) retryDueVersions(ctx context.Context, handedOff *int) error {
+	due, err := l.store.ListDuePendingVersions(ctx, l.nowFn())
+	if err != nil {
+		l.logger.Error("poll list due versions failed", "loop", loopName, "error", err.Error())
+		return fmt.Errorf("poll list due versions: %w", err)
+	}
+	for _, v := range due {
+		if l.maxPerRound > 0 && *handedOff >= l.maxPerRound {
+			break
+		}
+		task, err := l.store.GetTask(ctx, v.MovieID)
+		if err != nil {
+			l.logger.Error("poll read task for due version failed",
+				"loop", loopName,
+				"movie_id", v.MovieID,
+				"infohash", v.Infohash,
+				"error", err.Error(),
+			)
+			return fmt.Errorf("poll due version task %s: %w", v.MovieID, err)
+		}
+		if task.SubscriptionID != nil {
+			continue
+		}
+		if v.Source == store.SourceJavDBMagnet {
+			magnets, err := l.javdb.Magnets(ctx, v.MovieID)
+			if err != nil {
+				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				l.logger.Error("poll re-read magnets for retry failed",
+					"loop", loopName,
+					"movie_id", v.MovieID,
+					"number", task.Number,
+					"infohash", v.Infohash,
+					"error_code", appapi.Classify(err),
+					"error", err.Error(),
+				)
+				return fmt.Errorf("poll retry magnets %s: %w", v.MovieID, err)
+			}
+			l.metrics.RecordUpstream("javdb", "ok")
+			if !hasMagnetHash(magnets, v.Infohash) {
+				reason := fmt.Sprintf("magnet %s no longer present upstream", v.Infohash)
+				if err := l.markVersionFailed(ctx, v, task.Number, reason); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		handed, err := l.handoffVersion(ctx, v, task.Number)
+		if err != nil {
+			return err
+		}
+		if handed {
+			*handedOff = *handedOff + 1
+		}
+	}
+	return nil
+}
+
+func (l *Loop) handoffVersion(ctx context.Context, v store.Version, number string) (bool, error) {
+	alreadyExists, err := l.ensureAdded(ctx, v.Infohash, number, v.Source, v.Payload)
+	if err != nil {
+		l.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
+		if rerr := l.recordAddFailure(ctx, v, number, err); rerr != nil {
+			return false, rerr
+		}
+		return false, nil
+	}
+	if alreadyExists {
+		l.logger.Info("poll infohash already in qbittorrent",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"number", number,
+			"infohash", v.Infohash,
+		)
+	}
+
+	if _, err := l.store.UpdateVersionHandedOff(ctx, v.Infohash, true); err != nil {
+		l.logger.Error("poll mark version handed off failed",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"infohash", v.Infohash,
+			"error", err.Error(),
+		)
+		return false, fmt.Errorf("poll mark handed off %s: %w", v.Infohash, err)
+	}
+	l.metrics.IncHandoff(loopName)
+	l.logger.Debug("poll item handed off",
+		"loop", loopName,
+		"movie_id", v.MovieID,
+		"number", number,
+		"infohash", v.Infohash,
+		"source", v.Source,
+		"category", l.category,
+	)
+	return true, nil
+}
+
+func retryBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := retryBaseDelay
+	for i := 1; i < attempt; i++ {
+		if delay >= retryMaxDelay/2 {
+			return retryMaxDelay
+		}
+		delay *= 2
+	}
+	if delay > retryMaxDelay {
+		return retryMaxDelay
+	}
+	return delay
+}
+
+func (l *Loop) recordAddFailure(ctx context.Context, v store.Version, number string, err error) error {
+	if qbittorrent.IsPermanent(err) {
+		return l.markVersionFailed(ctx, v, number, err.Error())
+	}
+	attempt := v.Attempts + 1
+	nextAttemptAt := l.nowFn().Add(retryBackoff(attempt))
+	updated, uerr := l.store.RecordVersionTransientError(ctx, v.Infohash, err.Error(), nextAttemptAt)
+	if uerr != nil {
+		l.logger.Error("poll record version transient failure failed",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"number", number,
+			"infohash", v.Infohash,
+			"error", uerr.Error(),
+		)
+		return fmt.Errorf("record transient failure %s: %w", v.Infohash, uerr)
+	}
+	l.logger.Warn("poll version add failed, will retry",
+		"loop", loopName,
+		"movie_id", v.MovieID,
+		"number", number,
+		"infohash", v.Infohash,
+		"source", v.Source,
+		"category", l.category,
+		"attempt", updated.Attempts,
+		"next_attempt_at", updated.NextAttemptAt,
+		"error", err.Error(),
+	)
+	return nil
+}
+
+func (l *Loop) markVersionFailed(ctx context.Context, v store.Version, number, reason string) error {
+	if _, err := l.store.UpdateVersionFailed(ctx, v.Infohash, reason); err != nil {
+		l.logger.Error("poll mark version failed failed",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"number", number,
+			"infohash", v.Infohash,
+			"error", err.Error(),
+		)
+		return fmt.Errorf("mark version failed %s: %w", v.Infohash, err)
+	}
+	l.logger.Error("poll version failed permanently",
+		"loop", loopName,
+		"movie_id", v.MovieID,
+		"number", number,
+		"infohash", v.Infohash,
+		"source", v.Source,
+		"category", l.category,
+		"attempt", v.Attempts+1,
+		"error", reason,
+	)
+	return nil
+}
+
+func hasMagnetHash(magnets []appapi.Magnet, hash string) bool {
+	for _, m := range magnets {
+		if m.Hash == hash {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Loop) processListRemovals(ctx context.Context) error {
