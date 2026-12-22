@@ -36,6 +36,7 @@ type MTeam interface {
 type QBT interface {
 	HasTorrent(ctx context.Context, infohash string) (bool, error)
 	AddMagnet(ctx context.Context, magnetURL, category string) (alreadyExists bool, err error)
+	AddTorrent(ctx context.Context, infohash string, torrent []byte, category string) (alreadyExists bool, err error)
 }
 
 // Store is the persistence surface a poll round needs.
@@ -168,22 +169,41 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			continue
 		}
 
-		if _, err := l.store.GetVersion(ctx, selected.Hash); err == nil {
+		source := store.SourceJavDBMagnet
+		infohash := selected.Hash
+		var payload []byte
+		if l.mteam != nil {
+			torrent, err := l.mteam.Resolve(ctx, item.Number)
+			if err != nil {
+				l.logger.Error("poll M-Team resolve failed",
+					"loop", loopName,
+					"movie_id", item.MovieID,
+					"number", item.Number,
+					"error", err.Error(),
+				)
+				return fmt.Errorf("poll mteam resolve %s: %w", item.Number, err)
+			}
+			source = store.SourceMTeamTorrent
+			infohash = torrent.Infohash
+			payload = torrent.Bytes
+		}
+
+		if _, err := l.store.GetVersion(ctx, infohash); err == nil {
 			l.logger.Debug("poll infohash already recorded",
 				"loop", loopName,
 				"movie_id", item.MovieID,
 				"number", item.Number,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 			)
 			continue
 		} else if !errors.Is(err, store.ErrNotFound) {
 			l.logger.Error("poll read version by infohash failed",
 				"loop", loopName,
 				"movie_id", item.MovieID,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 				"error", err.Error(),
 			)
-			return fmt.Errorf("poll read version %s: %w", selected.Hash, err)
+			return fmt.Errorf("poll read version %s: %w", infohash, err)
 		}
 
 		if _, _, err := l.store.CreateTaskIfAbsent(ctx, item.MovieID, item.Number, nil); err != nil {
@@ -191,18 +211,19 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			return fmt.Errorf("poll persist task %s: %w", item.MovieID, err)
 		}
 		version, err := l.store.CreateVersion(ctx, store.Version{
-			Infohash: selected.Hash,
+			Infohash: infohash,
 			MovieID:  item.MovieID,
-			Source:   store.SourceJavDBMagnet,
+			Source:   source,
+			Payload:  payload,
 		})
 		if err != nil {
 			l.logger.Error("poll persist pending version failed",
 				"loop", loopName,
 				"movie_id", item.MovieID,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 				"error", err.Error(),
 			)
-			return fmt.Errorf("poll persist version %s: %w", selected.Hash, err)
+			return fmt.Errorf("poll persist version %s: %w", infohash, err)
 		}
 		l.logger.Debug("poll version persisted pending",
 			"loop", loopName,
@@ -212,25 +233,25 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			"source", version.Source,
 		)
 
-		alreadyExists, err := l.ensureAdded(ctx, selected.Hash, item.Number)
+		alreadyExists, err := l.ensureAdded(ctx, infohash, item.Number, source, payload)
 		if err != nil {
 			l.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
 			l.logger.Error("poll add to qbittorrent failed",
 				"loop", loopName,
 				"movie_id", item.MovieID,
 				"number", item.Number,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 				"category", l.category,
 				"error", err.Error(),
 			)
-			return fmt.Errorf("poll add %s: %w", selected.Hash, err)
+			return fmt.Errorf("poll add %s: %w", infohash, err)
 		}
 		if alreadyExists {
 			l.logger.Info("poll infohash already in qbittorrent",
 				"loop", loopName,
 				"movie_id", item.MovieID,
 				"number", item.Number,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 			)
 		}
 
@@ -266,7 +287,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	return nil
 }
 
-func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, error) {
+func (l *Loop) ensureAdded(ctx context.Context, infohash, number, source string, payload []byte) (bool, error) {
 	exists, err := l.qbt.HasTorrent(ctx, infohash)
 	if err != nil {
 		return false, err
@@ -275,7 +296,12 @@ func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, 
 	if exists {
 		return true, nil
 	}
-	already, err := l.qbt.AddMagnet(ctx, appapi.MagnetLink(infohash, number), l.category)
+	var already bool
+	if source == store.SourceMTeamTorrent {
+		already, err = l.qbt.AddTorrent(ctx, infohash, payload, l.category)
+	} else {
+		already, err = l.qbt.AddMagnet(ctx, appapi.MagnetLink(infohash, number), l.category)
+	}
 	if err != nil {
 		return false, err
 	}
