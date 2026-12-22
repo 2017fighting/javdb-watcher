@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,12 +32,13 @@ const testToken = "test-token"
 var fixedNow = time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 
 type recorded struct {
-	method string
-	path   string
-	query  string
-	body   string
-	header http.Header
-	form   url.Values
+	method    string
+	path      string
+	query     string
+	body      string
+	header    http.Header
+	form      url.Values
+	multipart *multipart.Form
 }
 
 type fakeJavDB struct {
@@ -182,6 +185,14 @@ func (f *fakeQBT) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	rec := recorded{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, body: string(body), header: r.Header.Clone()}
 	rec.form, _ = url.ParseQuery(string(body))
+	if contentType := r.Header.Get("Content-Type"); strings.HasPrefix(contentType, "multipart/form-data") {
+		if _, params, err := mime.ParseMediaType(contentType); err == nil && params["boundary"] != "" {
+			form, err := multipart.NewReader(strings.NewReader(string(body)), params["boundary"]).ReadForm(1 << 20)
+			if err == nil {
+				rec.multipart = form
+			}
+		}
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, rec)
 	loginFail := f.loginFail
@@ -233,6 +244,8 @@ func (f *fakeQBT) handle(w http.ResponseWriter, r *http.Request) {
 
 type fixture struct {
 	loop    *poll.Loop
+	opts    poll.Options
+	mteam   *fakePollMTeam
 	store   *store.Store
 	javdb   *fakeJavDB
 	qbt     *fakeQBT
@@ -271,7 +284,7 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 		},
 	}))
 	clock := fixedNow
-	loop := poll.New(poll.Options{
+	opts := poll.Options{
 		ListID:      "k4EVE4",
 		Category:    "jav",
 		MaxPerRound: maxPerRound,
@@ -281,8 +294,9 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 		Metrics:     metrics,
 		Logger:      logger,
 		Now:         func() time.Time { return clock },
-	})
-	return &fixture{loop: loop, store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, clock: &clock}
+	}
+	loop := poll.New(opts)
+	return &fixture{loop: loop, opts: opts, store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, clock: &clock}
 }
 
 func (fx *fixture) setNow(t time.Time) {

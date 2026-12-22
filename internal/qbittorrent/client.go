@@ -4,11 +4,15 @@
 package qbittorrent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -124,6 +128,41 @@ func (c *Client) AddMagnet(ctx context.Context, magnetURL, category string) (boo
 	if err != nil {
 		return false, err
 	}
+	return interpretAddResponse(status, body)
+}
+
+// AddTorrent adds one private torrent file as multipart/form-data with only
+// the category field. The file part carries the raw .torrent bytes and
+// application/x-bittorrent content type. The boolean reports that qBittorrent
+// considered the infohash already present, which is treated as success.
+func (c *Client) AddTorrent(ctx context.Context, infohash string, torrent []byte, category string) (bool, error) {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if err := writer.WriteField("category", category); err != nil {
+		return false, &Error{Op: "add", Message: "encode category: " + err.Error(), Permanent: false}
+	}
+	safeName := strings.NewReplacer(`"`, "", `\`, "").Replace(strings.ToLower(strings.TrimSpace(infohash)) + ".torrent")
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Disposition", `form-data; name="torrents"; filename="`+safeName+`"`)
+	header.Set("Content-Type", "application/x-bittorrent")
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		return false, &Error{Op: "add", Message: "encode torrent part: " + err.Error(), Permanent: false}
+	}
+	if _, err := part.Write(torrent); err != nil {
+		return false, &Error{Op: "add", Message: "encode torrent bytes: " + err.Error(), Permanent: false}
+	}
+	if err := writer.Close(); err != nil {
+		return false, &Error{Op: "add", Message: "finish multipart: " + err.Error(), Permanent: false}
+	}
+	status, body, _, err := c.requestRaw(ctx, http.MethodPost, addPath, nil, buf.Bytes(), writer.FormDataContentType(), true)
+	if err != nil {
+		return false, err
+	}
+	return interpretAddResponse(status, body)
+}
+
+func interpretAddResponse(status int, body string) (bool, error) {
 	trimmed := strings.TrimSpace(body)
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "already") || strings.Contains(lower, "exist") {
@@ -132,11 +171,29 @@ func (c *Client) AddMagnet(ctx context.Context, magnetURL, category string) (boo
 	if status < 200 || status >= 300 {
 		return false, statusError("add", status, trimmed)
 	}
-	if trimmed == "Ok." || strings.EqualFold(trimmed, "ok") {
+	if trimmed == "Ok." || strings.EqualFold(trimmed, "ok") || trimmed == "" {
 		return false, nil
 	}
 	if trimmed == "Fails." || strings.Contains(lower, "fail") {
 		return false, &Error{Op: "add", Status: status, Message: trimmed, Permanent: true}
+	}
+	var payload struct {
+		Success *bool  `json:"success"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(trimmed), &payload) == nil && payload.Success != nil {
+		if *payload.Success {
+			return false, nil
+		}
+		message := "qBittorrent add rejected"
+		if payload.Error != "" {
+			message += ": " + payload.Error
+		}
+		msgLower := strings.ToLower(payload.Error)
+		if strings.Contains(msgLower, "already") || strings.Contains(msgLower, "exist") {
+			return true, nil
+		}
+		return false, &Error{Op: "add", Status: status, Message: message, Permanent: true}
 	}
 	return false, &Error{Op: "add", Status: status, Message: trimmed, Permanent: true}
 }
@@ -150,20 +207,30 @@ func statusError(op string, status int, body string) error {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, query, form url.Values, withCookies bool) (int, string, []*http.Cookie, error) {
+	var body []byte
+	contentType := ""
+	if method == http.MethodPost {
+		body = []byte(form.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	}
+	return c.requestRaw(ctx, method, path, query, body, contentType, withCookies)
+}
+
+func (c *Client) requestRaw(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, withCookies bool) (int, string, []*http.Cookie, error) {
 	u := c.baseURL + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	var body io.Reader
-	if method == http.MethodPost {
-		body = strings.NewReader(form.Encode())
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	req, err := http.NewRequestWithContext(ctx, method, u, reader)
 	if err != nil {
 		return 0, "", nil, &Error{Op: path, Message: "build request: " + err.Error(), Permanent: false}
 	}
-	if method == http.MethodPost {
-		req.Header.Set("content-type", "application/x-www-form-urlencoded")
+	if contentType != "" {
+		req.Header.Set("content-type", contentType)
 	}
 	if withCookies {
 		if cookieHeader := c.cookieHeader(); cookieHeader != "" {
