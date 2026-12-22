@@ -768,7 +768,7 @@ func TestPollRoundBudgetCapsHandoffsAtMaxPerRound(t *testing.T) {
 	}
 }
 
-func TestPollRoundInvalidCandidatesCreateNoRows(t *testing.T) {
+func TestPollRoundInvalidMagnetCandidatesCreateNoRows(t *testing.T) {
 	fx := newFixture(t, 10)
 	fx.javdb.setItems([]map[string]string{
 		{"id": "movieBad", "number": "BAD-001"},
@@ -782,7 +782,7 @@ func TestPollRoundInvalidCandidatesCreateNoRows(t *testing.T) {
 		t.Fatalf("Round: %v", err)
 	}
 	if tasks, versions := countRows(t, fx.store); len(tasks) != 0 || versions != 0 {
-		t.Errorf("invalid candidates created rows: tasks=%v versions=%d", tasks, versions)
+		t.Errorf("invalid magnet candidates created rows: tasks=%v versions=%d", tasks, versions)
 	}
 	if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 1 {
 		t.Errorf("waiting_for_magnet = %v, want 1", got)
