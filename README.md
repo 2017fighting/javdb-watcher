@@ -2,7 +2,7 @@
 
 把 JavDB「想看」清单与女优订阅里的番号，变成 qBittorrent 里一条已经在下的种子——然后就不管了。
 
-**代码还没有。** 这个仓现在是一张地图：`wayfinder:map` 那张 issue 是唯一的进度真相，每一张票据是它的子 issue。
+**代码还没有，规格有了。** [`docs/spec.md`](docs/spec.md) 是这条路走到头时写下的 build-ready 规格（每条裁决都标了来源票），可以拿去 `/to-tickets`。地图本身在 `wayfinder:map` 那张 issue 上——它是进度真相，规格是终点产物。
 
 ## 这一刀切在哪
 
