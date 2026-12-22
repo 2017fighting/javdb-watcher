@@ -36,13 +36,16 @@ func TestDeviceRegistersOnceAndCaches(t *testing.T) {
 
 // TestDeviceConcurrentFirstUseSharesOneRegistration 钉住：并发首次请求共享一次登记。
 //
-// poll、订阅与面板的「测试连接」可能同时起跑；没有这道合并，三处各自登记三台。
+// 轮询与订阅可能同时起跑；没有这道合并，两处各自登记一台。
 func TestDeviceConcurrentFirstUseSharesOneRegistration(t *testing.T) {
 	m := NewDeviceManager()
 	var calls atomic.Int32
 	release := make(chan struct{})
+	registerStarted := make(chan struct{})
+	var startedOnce sync.Once
 	register := func(context.Context) (Device, error) {
 		calls.Add(1)
+		startedOnce.Do(func() { close(registerStarted) })
 		<-release // 让并发调用都堆在「登记中」
 		return Device{ID: "zgderkluz0.shared", Secret: "s"}, nil
 	}
@@ -50,15 +53,26 @@ func TestDeviceConcurrentFirstUseSharesOneRegistration(t *testing.T) {
 	const n = 8
 	var wg sync.WaitGroup
 	errs := make([]error, n)
+	start := make(chan struct{})
+	calling := make(chan struct{}, n)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			<-start
+			calling <- struct{}{}
 			_, errs[i] = m.Credentials(context.Background(), register)
 		}(i)
 	}
-	// 给 goroutine 一点时间都进到等待态；release 之前它们谁也不该登记完。
-	time.Sleep(20 * time.Millisecond)
+	close(start)
+	for i := 0; i < n; i++ {
+		<-calling
+	}
+	select {
+	case <-registerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("registration did not start")
+	}
 	close(release)
 	wg.Wait()
 
@@ -168,7 +182,10 @@ func TestStaticDeviceNeverRegisters(t *testing.T) {
 func TestDeviceWaiterHonorsContextCancel(t *testing.T) {
 	m := NewDeviceManager()
 	release := make(chan struct{})
+	registerEntered := make(chan struct{})
+	var enteredOnce sync.Once
 	register := func(context.Context) (Device, error) {
+		enteredOnce.Do(func() { close(registerEntered) })
 		<-release
 		return Device{ID: "zgderkluz0.slow", Secret: "s"}, nil
 	}
@@ -177,7 +194,11 @@ func TestDeviceWaiterHonorsContextCancel(t *testing.T) {
 		_, err := m.Credentials(context.Background(), register)
 		done <- err
 	}()
-	time.Sleep(10 * time.Millisecond)
+	select {
+	case <-registerEntered:
+	case <-time.After(time.Second):
+		t.Fatal("registration did not start")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

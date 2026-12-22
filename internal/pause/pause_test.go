@@ -21,10 +21,10 @@ func TestTriggerIsIdempotentLogsOnceAndKeepsFirstReason(t *testing.T) {
 	c := pause.New(metrics, logger)
 
 	first := errors.New("token expired")
-	if !c.Trigger(pause.ReasonTokenInvalid, first) {
+	if !c.Trigger("poll", pause.ReasonTokenInvalid, first) {
 		t.Fatal("first Trigger = false, want true")
 	}
-	if c.Trigger(pause.ReasonListGone, errors.New("list gone")) {
+	if c.Trigger("subscription", pause.ReasonListGone, errors.New("list gone")) {
 		t.Fatal("second Trigger = true, want false")
 	}
 	if !c.Paused() || c.Reason() != pause.ReasonTokenInvalid {

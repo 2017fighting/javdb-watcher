@@ -823,9 +823,11 @@ func TestSubscriptionRoundHandsOffWithOwnBudgetSourceAndSummary(t *testing.T) {
 	}
 	sawHandoffDebug := false
 	for _, line := range fx.logLines(t) {
-		if line["level"] == "debug" && line["msg"] == "subscription item handed off" &&
-			line["movie_id"] == "handA1" && line["infohash"] == hashes["handA1"] &&
-			line["source"] == store.SourceJavDBMagnet && line["category"] == "jav" {
+		if line["level"] == "debug" && line["loop"] == "subscription" &&
+			line["movie_id"] == "handA1" && line["number"] == "HA-001" &&
+			line["infohash"] == hashes["handA1"] &&
+			line["source"] == store.SourceJavDBMagnet && line["category"] == "jav" &&
+			line["dry_run"] == false {
 			sawHandoffDebug = true
 		}
 	}

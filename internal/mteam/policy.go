@@ -1,11 +1,11 @@
-// 本文件是 M-Team 候选的定选策略（规格 §5.2「种子选择策略」，本票落定、可调）。
+// 本文件是 M-Team 候选的定选策略：从搜索命中里确定性地挑一条。
 //
-// 裁决顺序照规格：
+// 裁决顺序：
 //
 //	seeders 降序 → 折扣（FREE 优先）→ 体积降序
 //
 // 三个键全等时按 torrent id 升序做最后裁决：选择必须是确定性的，否则同一部片
-// 每轮都可能选到不同的种子，白下载一次种子（那是 M-Team 唯一的瓶颈配额）。
+// 每轮都可能选到不同的种子，白下载一次种子。
 package mteam
 
 import "strings"
@@ -22,10 +22,7 @@ type Hit struct {
 	Seeders int
 	// Discount 是折扣标记（FREE / PERCENT_50 / …，空串表示没有折扣）。
 	Discount string
-	// Labels 是 labelsNew 原样。
-	//
-	// ⚠️ 中字只信它：detail 里那个 hasChineseSubtitle 实测在 labelsNew 明明写着
-	// 「中字」时仍然是 false（一个看起来权威、实际不填的字段，规格 §5.2）。
+	// Labels 是 labelsNew 原样；中字判断只看这里。
 	Labels []string
 }
 
