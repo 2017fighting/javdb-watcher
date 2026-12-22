@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
+	"github.com/2017fighting/javdb-watcher/internal/loopops"
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
 
@@ -32,7 +33,7 @@ func (l *Loop) resolveScreen(ctx context.Context) (*screenRules, error) {
 	}
 	tags, err := l.javdb.TagVocabulary(ctx, tagTypeCategories)
 	if err != nil {
-		l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+		loopops.RecordUpstreamError(l.metrics, "javdb", appapi.IsPermanent(err))
 		if appapi.IsAuthError(err) {
 			return nil, fmt.Errorf("subscription screen vocabulary: %w", err)
 		}
