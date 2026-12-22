@@ -193,7 +193,7 @@ func (l *Loop) round(ctx context.Context) error {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
 		}
-		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Todo{
 			MovieID: item.MovieID,
 			Number:  item.Number,
 		})

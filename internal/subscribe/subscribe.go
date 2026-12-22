@@ -369,7 +369,7 @@ func (l *Loop) round(ctx context.Context) error {
 			}
 		}
 
-		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Todo{
 			MovieID:        work.MovieID,
 			Number:         work.Number,
 			SubscriptionID: &sub.ID,
