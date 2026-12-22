@@ -1,5 +1,5 @@
 // Package enqueue owns the shared source-selection, persistence, retry and
-// qBittorrent handoff path used by both the want-list poll loop and the
+// qBittorrent handoff path used by both the WantWatch poll loop and the
 // subscription loop.
 package enqueue
 
@@ -61,7 +61,7 @@ type Store interface {
 	GetTask(ctx context.Context, movieID string) (store.Task, error)
 }
 
-// Todo is one todo (a want-list item or a new subscription work) entering the
+// Todo is one todo (a WantWatch item or a new subscription work) entering the
 // shared source/persist/add path.
 type Todo struct {
 	MovieID        string

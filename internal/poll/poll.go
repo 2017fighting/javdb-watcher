@@ -1,4 +1,4 @@
-// Package poll runs one complete round of the JavDB want-list loop.
+// Package poll runs one complete round of the JavDB WantWatch loop.
 package poll
 
 import (

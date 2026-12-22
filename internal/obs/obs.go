@@ -91,7 +91,7 @@ func New() *Metrics {
 		SkippedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "jw",
 			Name:      "skipped_total",
-			Help:      "Subscription items filtered out by reason.",
+			Help:      "Subscription items skipped by the screen, by reason.",
 		}, []string{"reason"}),
 		ScreenVocabularyOK: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: "jw",
