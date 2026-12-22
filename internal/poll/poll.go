@@ -43,6 +43,7 @@ type Store interface {
 	CreateVersion(ctx context.Context, v store.Version) (store.Version, error)
 	UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (store.Version, error)
 	RecordVersionTransientError(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
+	UpdateVersionFailed(ctx context.Context, infohash, lastError string) (store.Version, error)
 	ListDuePendingVersions(ctx context.Context, now time.Time) ([]store.Version, error)
 	GetTask(ctx context.Context, movieID string) (store.Task, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
@@ -325,6 +326,9 @@ func retryBackoff(attempt int) time.Duration {
 }
 
 func (l *Loop) recordAddFailure(ctx context.Context, v store.Version, number string, err error) error {
+	if qbittorrent.IsPermanent(err) {
+		return l.markVersionFailed(ctx, v, number, err.Error())
+	}
 	attempt := v.Attempts + 1
 	nextAttemptAt := l.nowFn().Add(retryBackoff(attempt))
 	updated, uerr := l.store.RecordVersionTransientError(ctx, v.Infohash, err.Error(), nextAttemptAt)
@@ -348,6 +352,30 @@ func (l *Loop) recordAddFailure(ctx context.Context, v store.Version, number str
 		"attempt", updated.Attempts,
 		"next_attempt_at", updated.NextAttemptAt,
 		"error", err.Error(),
+	)
+	return nil
+}
+
+func (l *Loop) markVersionFailed(ctx context.Context, v store.Version, number, reason string) error {
+	if _, err := l.store.UpdateVersionFailed(ctx, v.Infohash, reason); err != nil {
+		l.logger.Error("poll mark version failed failed",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"number", number,
+			"infohash", v.Infohash,
+			"error", err.Error(),
+		)
+		return fmt.Errorf("mark version failed %s: %w", v.Infohash, err)
+	}
+	l.logger.Error("poll version failed permanently",
+		"loop", loopName,
+		"movie_id", v.MovieID,
+		"number", number,
+		"infohash", v.Infohash,
+		"source", v.Source,
+		"category", l.category,
+		"attempt", v.Attempts+1,
+		"error", reason,
 	)
 	return nil
 }
