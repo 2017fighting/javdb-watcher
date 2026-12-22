@@ -44,7 +44,7 @@ func (c *Client) Detail(ctx context.Context, movieID string) (MovieDetail, error
 	path := "/api/v4/movies/" + url.PathEscape(id)
 	params := url.Values{"from_rankings": {"false"}}
 
-	raw, err := c.do(ctx, http.MethodGet, path, params, nil)
+	raw, err := c.do(ctx, http.MethodGet, path, params, nil, false)
 	if err != nil {
 		return MovieDetail{}, err
 	}

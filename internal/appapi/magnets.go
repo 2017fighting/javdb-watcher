@@ -46,7 +46,7 @@ func (c *Client) Magnets(ctx context.Context, movieID string) ([]Magnet, error) 
 
 	path := "/api/v1/movies/" + url.PathEscape(movieID) + "/magnets"
 	var raw json.RawMessage
-	if err := c.GetJSON(ctx, path, nil, &raw); err != nil {
+	if err := c.getJSON(ctx, path, nil, &raw, true); err != nil {
 		return nil, err
 	}
 

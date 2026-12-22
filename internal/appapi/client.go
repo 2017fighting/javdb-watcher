@@ -181,7 +181,9 @@ var authActions = map[string]bool{
 type Client struct {
 	// Host 形如 https://jdforrepam.com，结尾斜杠会被去掉。
 	Host string
-	// Token 是用户手工从 App 导出的 JWT。空字符串表示匿名请求。
+	// Token 是用户手工从 App 导出的 JWT。空字符串表示匿名请求；
+	// 非空时也只有明确要求登录态的方法（Magnets、TagVocabulary、删清单项）
+	// 才会带上 Authorization 头，匿名读不附带。
 	Token string
 	// Identity 是设备与版本信息。
 	Identity Identity
@@ -277,18 +279,28 @@ func successTruthy(v any) bool {
 //
 // dest 为 nil 时只校验成功与否，不解析负载。
 func (c *Client) GetJSON(ctx context.Context, path string, params url.Values, dest any) error {
-	raw, err := c.do(ctx, http.MethodGet, path, params, nil)
-	if err != nil {
-		return err
-	}
-	return decodeInto(path, raw, dest)
+	return c.getJSON(ctx, path, params, dest, false)
 }
 
 // PostFormJSON 发一次签名的 POST（application/x-www-form-urlencoded）。
 //
 // 建清单走的就是这条：`POST /api/v1/lists` 收的是表单，不是 JSON（JSON 被拒）。
 func (c *Client) PostFormJSON(ctx context.Context, path string, form url.Values, dest any) error {
-	raw, err := c.do(ctx, http.MethodPost, path, nil, form)
+	return c.postFormJSON(ctx, path, form, dest, false)
+}
+
+// getJSON 是 GetJSON 的带开关版本：authenticated 为真时才附带 token。
+func (c *Client) getJSON(ctx context.Context, path string, params url.Values, dest any, authenticated bool) error {
+	raw, err := c.do(ctx, http.MethodGet, path, params, nil, authenticated)
+	if err != nil {
+		return err
+	}
+	return decodeInto(path, raw, dest)
+}
+
+// postFormJSON 是 PostFormJSON 的带开关版本：authenticated 为真时才附带 token。
+func (c *Client) postFormJSON(ctx context.Context, path string, form url.Values, dest any, authenticated bool) error {
+	raw, err := c.do(ctx, http.MethodPost, path, nil, form, authenticated)
 	if err != nil {
 		return err
 	}
@@ -299,8 +311,8 @@ func (c *Client) PostFormJSON(ctx context.Context, path string, form url.Values,
 //
 // 上游计量挂在这里：一条逻辑请求记一条（重试与重新登记都算同一条），结局按
 // IsPermanent 分流（auth = 凭据失效、protocol = 签名/信封不兼容都算永久；其余等一会儿就好）。
-func (c *Client) do(ctx context.Context, method, path string, params, form url.Values) (json.RawMessage, error) {
-	return c.exchange(ctx, method, path, params, form)
+func (c *Client) do(ctx context.Context, method, path string, params, form url.Values, authenticated bool) (json.RawMessage, error) {
+	return c.exchange(ctx, method, path, params, form, authenticated)
 }
 
 // exchange 把一条逻辑请求发完，并处置两类可恢复的失败：
@@ -310,11 +322,11 @@ func (c *Client) do(ctx context.Context, method, path string, params, form url.V
 //     但**只重放幂等 GET** —— 重放写操作等于替用户重做一遍（规格 §5.1）。
 //
 // 签名里带时间戳与 nonce，所以每次尝试都重新组装请求，而不是重发同一个 *http.Request。
-func (c *Client) exchange(ctx context.Context, method, path string, params, form url.Values) (json.RawMessage, error) {
+func (c *Client) exchange(ctx context.Context, method, path string, params, form url.Values, authenticated bool) (json.RawMessage, error) {
 	retries := 0
 	deviceRecovered := false
 	for {
-		req, device, err := c.newRequest(ctx, method, path, params, form)
+		req, device, err := c.newRequest(ctx, method, path, params, form, authenticated)
 		if err != nil {
 			return nil, err
 		}
@@ -341,12 +353,12 @@ func (c *Client) exchange(ctx context.Context, method, path string, params, form
 }
 
 // newRequest 组装并签名一次请求，返回请求本身与它用的设备（供失效时丢弃）。
-func (c *Client) newRequest(ctx context.Context, method, path string, params, form url.Values) (*http.Request, Device, error) {
+func (c *Client) newRequest(ctx context.Context, method, path string, params, form url.Values, authenticated bool) (*http.Request, Device, error) {
 	device, err := c.credentials(ctx)
 	if err != nil {
 		return nil, Device{}, err
 	}
-	req, err := c.buildRequest(ctx, method, path, params, form, device, false)
+	req, err := c.buildRequest(ctx, method, path, params, form, device, false, authenticated)
 	return req, device, err
 }
 
@@ -361,8 +373,9 @@ func (c *Client) credentials(ctx context.Context) (Device, error) {
 // buildRequest 按方法分派公共参数、签名并挂上头。
 //
 // registering 为真时是「登记新设备」：用 x-jd-key 而非 x-jd-device，且不带 token
-// （登记者还没有账号上下文，带上只会让服务端多验一次）。
-func (c *Client) buildRequest(ctx context.Context, method, path string, params, form url.Values, device Device, registering bool) (*http.Request, error) {
+// （登记者还没有账号上下文，带上只会让服务端多验一次）。authenticated 为真时
+// 才挂 Authorization；匿名读即使 c.Token 非空也不带。
+func (c *Client) buildRequest(ctx context.Context, method, path string, params, form url.Values, device Device, registering, authenticated bool) (*http.Request, error) {
 	fields := c.Identity.values()
 
 	// 公共参数的位置由方法决定，且**签名覆盖的就是发出去的那一份**：
@@ -417,7 +430,7 @@ func (c *Client) buildRequest(ctx context.Context, method, path string, params, 
 		req.Header.Set(headerKey, device.ID)
 	} else {
 		req.Header.Set(headerDevice, device.ID)
-		if c.Token != "" {
+		if authenticated && c.Token != "" {
 			req.Header.Set("authorization", "Bearer "+c.Token)
 		}
 	}
@@ -439,7 +452,7 @@ func (c *Client) registerDevice(ctx context.Context) (Device, error) {
 	const path = "/api/v2/devices"
 
 	req, err := c.buildRequest(ctx, http.MethodPost, path, nil, nil,
-		Device{ID: AppKeyID, Secret: AppKey}, true)
+		Device{ID: AppKeyID, Secret: AppKey}, true, false)
 	if err != nil {
 		return Device{}, err
 	}

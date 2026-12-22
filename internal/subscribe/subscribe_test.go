@@ -151,8 +151,16 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case r.URL.Path == "/api/v2/devices":
+		if got := r.Header.Get("authorization"); got != "" {
+			http.Error(w, "device registration carried authorization "+got, http.StatusBadRequest)
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"device_id":"fake-device","device_secret":"fake-secret"}}`))
 	case r.URL.Path == "/api/v2/tags":
+		if got := r.Header.Get("authorization"); got != "Bearer "+testToken {
+			http.Error(w, "missing token", http.StatusUnauthorized)
+			return
+		}
 		f.mu.Lock()
 		failure := f.vocabFailure
 		vocab := append([]map[string]any(nil), f.vocab...)
@@ -163,6 +171,10 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"tags": vocab}})
 	case strings.HasPrefix(r.URL.Path, "/api/v4/movies/"):
+		if got := r.Header.Get("authorization"); got != "" {
+			http.Error(w, "movie detail read carried authorization "+got, http.StatusBadRequest)
+			return
+		}
 		movieID := strings.TrimPrefix(r.URL.Path, "/api/v4/movies/")
 		if onDetail != nil {
 			onDetail(movieID)
@@ -193,8 +205,16 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movie": movie}})
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/lists/") && strings.HasSuffix(r.URL.Path, "/movie_actions"):
+		if got := r.Header.Get("authorization"); got != "Bearer "+testToken {
+			http.Error(w, "missing token", http.StatusUnauthorized)
+			return
+		}
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": nil})
 	case r.URL.Path == "/api/v1/movies/tags":
+		if got := r.Header.Get("authorization"); got != "" {
+			http.Error(w, "movies/tags read carried authorization "+got, http.StatusBadRequest)
+			return
+		}
 		q, _ := url.ParseQuery(rec.query)
 		filter := q.Get("filter_by")
 		switch {

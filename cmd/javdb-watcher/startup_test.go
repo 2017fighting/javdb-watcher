@@ -96,8 +96,8 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		if c.method != http.MethodGet {
 			f.violate("lists method = %s, want GET", c.method)
 		}
-		if got := c.header.Get("authorization"); got != "Bearer "+f.wantToken {
-			f.violate("lists authorization = %q, want Bearer token", got)
+		if got := c.header.Get("authorization"); got != "" {
+			f.violate("lists authorization = %q, want empty (anonymous read)", got)
 		}
 		if got := c.header.Get("accept-language"); got != "zh-CN" {
 			f.violate("lists accept-language = %q, want zh-CN", got)
@@ -364,8 +364,8 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 			t.Errorf("lists request missing %s", header)
 		}
 	}
-	if got := requests[1].header.Get("authorization"); got != "Bearer token-secret-value" {
-		t.Errorf("authorization = %q", got)
+	if got := requests[1].header.Get("authorization"); got != "" {
+		t.Errorf("authorization = %q, want empty", got)
 	}
 	if got := requests[1].header.Get("accept-language"); got != "zh-CN" {
 		t.Errorf("accept-language = %q, want zh-CN", got)

@@ -21,8 +21,8 @@ const tagVocabPath = "/api/v2/tags"
 // ({tags:[{category,tags:[…]}]}) and flat/bare-array shapes are accepted.
 func (c *Client) TagVocabulary(ctx context.Context, tagType int) ([]Tag, error) {
 	var raw json.RawMessage
-	if err := c.GetJSON(ctx, tagVocabPath,
-		url.Values{"type": {strconv.Itoa(tagType)}}, &raw); err != nil {
+	if err := c.getJSON(ctx, tagVocabPath,
+		url.Values{"type": {strconv.Itoa(tagType)}}, &raw, true); err != nil {
 		return nil, fmt.Errorf("取标签词表: %w", err)
 	}
 	if len(raw) == 0 {
