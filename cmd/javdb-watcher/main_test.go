@@ -244,3 +244,383 @@ dsn: leaked-secret
 		})
 	}
 }
+
+func yamlWith(base, replacement string) string {
+	return strings.Replace(base, "qbt:\n  url: http://qbittorrent.example:8082\n", replacement, 1)
+}
+
+func TestConfigValidationBoundaries(t *testing.T) {
+	long32 := strings.Repeat("a", 32)
+	long33 := strings.Repeat("a", 33)
+	cases := []struct {
+		name      string
+		config    string
+		valid     bool
+		wantField string
+	}{
+		{
+			name: "valid minimal defaults",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+`,
+			valid: true,
+		},
+		{
+			name: "valid full schema",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: EvkJ
+    note: 佳苗るか
+qbt:
+  url: https://qbittorrent.example:8443
+  username: admin
+  category: jav
+mteam:
+  enabled: true
+loop:
+  poll: 15m
+  subscription: 1h
+  max_per_round: 10
+http:
+  metrics_listen: ":9108"
+log:
+  level: debug
+  format: json
+`,
+			valid: true,
+		},
+		{
+			name: "list_id length 1",
+			config: `javdb:
+  list_id: a
+qbt:
+  url: http://h:8082
+`,
+			valid: true,
+		},
+		{
+			name:   "list_id length 32",
+			config: fmt.Sprintf("javdb:\n  list_id: %s\nqbt:\n  url: http://h:8082\n", long32),
+			valid:  true,
+		},
+		{
+			name:      "list_id length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: %s\nqbt:\n  url: http://h:8082\n", long33),
+			wantField: "javdb.list_id",
+		},
+		{
+			name: "list_id empty",
+			config: `javdb:
+  list_id: ""
+qbt:
+  url: http://h:8082
+`,
+			wantField: "javdb.list_id",
+		},
+		{
+			name: "list_id bad character",
+			config: `javdb:
+  list_id: bad.id
+qbt:
+  url: http://h:8082
+`,
+			wantField: "javdb.list_id",
+		},
+		{
+			name:   "subscription id length 32",
+			config: fmt.Sprintf("javdb:\n  list_id: k4EVE4\nsubscriptions:\n  - id: %s\nqbt:\n  url: http://h:8082\n", long32),
+			valid:  true,
+		},
+		{
+			name: "subscription missing id",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - note: 无名
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name: "subscription id invalid character",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: bad.id
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name:      "subscription id length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nsubscriptions:\n  - id: %s\nqbt:\n  url: http://h:8082\n", long33),
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name: "subscription duplicate id",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: EvkJ
+  - id: EvkJ
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[1].id",
+		},
+		{
+			name: "qbt url bare host",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h
+`,
+			valid: true,
+		},
+		{
+			name: "qbt url no scheme",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: qbittorrent.example:8082
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url wrong scheme",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: ftp://qbittorrent.example:8082
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with path",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082/api
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with trailing slash",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082/
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with query",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082?x=1
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url missing",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  username: admin
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "category explicit jav",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: jav
+`,
+			valid: true,
+		},
+		{
+			name:   "category length 32 with allowed characters",
+			config: fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\n  category: %s\n", strings.Repeat("A-z_1 ", 5)+"ab"),
+			valid:  true,
+		},
+		{
+			name: "category empty",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: ""
+`,
+			wantField: "qbt.category",
+		},
+		{
+			name:      "category length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\n  category: %s\n", long33),
+			wantField: "qbt.category",
+		},
+		{
+			name: "category bad character",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: bad/cat
+`,
+			wantField: "qbt.category",
+		},
+		{
+			name: "log level debug",
+			config: yamlWith(`javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+`, `qbt:
+  url: http://qbittorrent.example:8082
+log:
+  level: debug
+`),
+			valid: true,
+		},
+		{
+			name: "log level error",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: error
+`,
+			valid: true,
+		},
+		{
+			name: "log level invalid",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: trace
+`,
+			wantField: "log.level",
+		},
+		{
+			name: "log level uppercase rejected",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: INFO
+`,
+			wantField: "log.level",
+		},
+		{
+			name: "log format text",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  format: text
+`,
+			valid: true,
+		},
+		{
+			name: "log format invalid",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  format: xml
+`,
+			wantField: "log.format",
+		},
+	}
+
+	for _, field := range []string{"poll", "subscription"} {
+		for _, tc := range []struct {
+			value string
+			valid bool
+		}{
+			{"0", true},
+			{"0s", true},
+			{"1m", true},
+			{"24h", true},
+			{"59s", false},
+			{"24h1m", false},
+			{"-1m", false},
+			{"15", false},
+		} {
+			cases = append(cases, struct {
+				name      string
+				config    string
+				valid     bool
+				wantField string
+			}{
+				name:      fmt.Sprintf("loop.%s=%s", field, tc.value),
+				config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\nloop:\n  %s: %s\n", field, tc.value),
+				valid:     tc.valid,
+				wantField: map[bool]string{false: "loop." + field}[tc.valid],
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"1", true},
+		{"500", true},
+		{"0", false},
+		{"501", false},
+		{"-1", false},
+		{"abc", false},
+	} {
+		cases = append(cases, struct {
+			name      string
+			config    string
+			valid     bool
+			wantField string
+		}{
+			name:      fmt.Sprintf("loop.max_per_round=%s", tc.value),
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\nloop:\n  max_per_round: %s\n", tc.value),
+			valid:     tc.valid,
+			wantField: map[bool]string{false: "loop.max_per_round"}[tc.valid],
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, raw, logs := runBinary(t, writeConfig(t, tc.config), validEnv())
+			if tc.valid {
+				if code != 0 {
+					t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+				}
+				for _, log := range logs {
+					if log["level"] == "error" {
+						t.Errorf("unexpected error log: %v\noutput:\n%s", log, raw)
+					}
+				}
+				return
+			}
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+			}
+			if !hasErrorLog(logs, tc.wantField, "") {
+				t.Errorf("missing error log with field %q; output:\n%s", tc.wantField, raw)
+			}
+			if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+				t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+			}
+		})
+	}
+}
