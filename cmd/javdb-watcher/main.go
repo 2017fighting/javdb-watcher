@@ -20,6 +20,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/config"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
@@ -57,6 +58,7 @@ type app struct {
 	mteam   poll.MTeam
 	qbt     *qbittorrent.Client
 	metrics *obs.Metrics
+	paused  *pause.Controller
 }
 
 func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
@@ -97,6 +99,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format)
 
 	metrics := obs.New()
+	paused := pause.New(metrics, logger)
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
 	var mteamClient poll.MTeam
@@ -151,6 +154,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		mteam:   mteamClient,
 		qbt:     qbtClient,
 		metrics: metrics,
+		paused:  paused,
 	}, 0
 }
 
@@ -181,6 +185,7 @@ func newRuntimeApp(a *app) *runtimeApp {
 			Store:       a.store,
 			Metrics:     a.metrics,
 			Logger:      a.logger,
+			Pause:       a.paused,
 		}),
 		subscribeLoop: subscribe.New(subscribe.Options{
 			Subscriptions: a.cfg.Subscriptions,
@@ -192,6 +197,7 @@ func newRuntimeApp(a *app) *runtimeApp {
 			Store:         a.store,
 			Metrics:       a.metrics,
 			Logger:        a.logger,
+			Pause:         a.paused,
 		}),
 	}
 }
@@ -235,6 +241,8 @@ func (rt *runtimeApp) runPollLoop() {
 		select {
 		case <-rt.ctx.Done():
 			return
+		case <-rt.paused.Done():
+			return
 		case <-ticker.C:
 			rt.pollLoop.Round(rt.ctx)
 		}
@@ -248,6 +256,8 @@ func (rt *runtimeApp) runSubscriptionLoop() {
 	for {
 		select {
 		case <-rt.ctx.Done():
+			return
+		case <-rt.paused.Done():
 			return
 		case <-ticker.C:
 			rt.subscribeLoop.Round(rt.ctx)

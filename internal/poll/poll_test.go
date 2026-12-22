@@ -42,12 +42,14 @@ type recorded struct {
 }
 
 type fakeJavDB struct {
-	mu             sync.Mutex
-	srv            *httptest.Server
-	items          map[int][]map[string]string
-	magnets        map[string][]map[string]any
-	removeFailures int
-	requests       []recorded
+	mu                 sync.Mutex
+	srv                *httptest.Server
+	items              map[int][]map[string]string
+	magnets            map[string][]map[string]any
+	removeFailures     int
+	listFailures       int
+	magnetAuthFailures int
+	requests           []recorded
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
@@ -114,9 +116,15 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unexpected filter_by", http.StatusBadRequest)
 			return
 		}
+		f.mu.Lock()
+		if f.listFailures > 0 {
+			f.listFailures--
+			f.mu.Unlock()
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		var page int
 		_, _ = fmt.Sscanf(q.Get("page"), "%d", &page)
-		f.mu.Lock()
 		items := append([]map[string]string(nil), f.items[page]...)
 		f.mu.Unlock()
 		movies := make([]map[string]string, 0, len(items))
@@ -141,8 +149,14 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "missing token", http.StatusUnauthorized)
 			return
 		}
-		movieID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/movies/"), "/magnets")
 		f.mu.Lock()
+		if f.magnetAuthFailures > 0 {
+			f.magnetAuthFailures--
+			f.mu.Unlock()
+			writeJSON(w, map[string]any{"success": 0, "action": "JWTVerificationError", "message": "token invalid", "data": nil})
+			return
+		}
+		movieID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/movies/"), "/magnets")
 		rows := append([]map[string]any(nil), f.magnets[movieID]...)
 		f.mu.Unlock()
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"magnets": rows}})
