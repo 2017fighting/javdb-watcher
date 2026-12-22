@@ -39,11 +39,12 @@ type recorded struct {
 }
 
 type fakeJavDB struct {
-	mu       sync.Mutex
-	srv      *httptest.Server
-	items    map[int][]map[string]string
-	magnets  map[string][]map[string]any
-	requests []recorded
+	mu             sync.Mutex
+	srv            *httptest.Server
+	items          map[int][]map[string]string
+	magnets        map[string][]map[string]any
+	removeFailures int
+	requests       []recorded
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
@@ -70,6 +71,12 @@ func (f *fakeJavDB) setMagnets(movieID string, rows ...map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.magnets[movieID] = rows
+}
+
+func (f *fakeJavDB) setRemoveFailures(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removeFailures = n
 }
 
 func (f *fakeJavDB) record(r *http.Request) recorded {
@@ -114,6 +121,18 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			movies = append(movies, item)
 		}
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movies": movies}})
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/lists/") && strings.HasSuffix(r.URL.Path, "/movie_actions"):
+		f.mu.Lock()
+		fail := f.removeFailures > 0
+		if fail {
+			f.removeFailures--
+		}
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "removal failed", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": nil})
 	case strings.HasPrefix(r.URL.Path, "/api/v1/movies/") && strings.HasSuffix(r.URL.Path, "/magnets"):
 		if got := r.Header.Get("authorization"); got != "Bearer "+testToken {
 			http.Error(w, "missing token", http.StatusUnauthorized)
@@ -224,11 +243,15 @@ type fixture struct {
 	qbt     *fakeQBT
 	metrics *obs.Metrics
 	logs    *bytes.Buffer
-	now     time.Time
+	clock   *time.Time
+}
+
+func (fx *fixture) setNow(t time.Time) {
+	*fx.clock = t
 }
 
 func (fx *fixture) advance(d time.Duration) {
-	fx.now = fx.now.Add(d)
+	*fx.clock = fx.clock.Add(d)
 }
 
 func (f *fakeQBT) setAdd(status int, response string) {
@@ -277,7 +300,8 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 			return attr
 		},
 	}))
-	fx := &fixture{store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, now: fixedNow}
+	clock := fixedNow
+	fx := &fixture{store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, clock: &clock}
 	fx.loop = poll.New(poll.Options{
 		ListID:      "k4EVE4",
 		Category:    "jav",
@@ -287,7 +311,7 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 		Store:       st,
 		Metrics:     metrics,
 		Logger:      logger,
-		Now:         func() time.Time { return fx.now },
+		Now:         func() time.Time { return *fx.clock },
 	})
 	return fx
 }
@@ -869,7 +893,7 @@ func TestPollRoundTransientBackoffDoublesAndCapsAt30m(t *testing.T) {
 		30 * time.Minute,
 	}
 	for i, delay := range delays {
-		roundAt := fx.now
+		roundAt := *fx.clock
 		if err := fx.loop.Round(ctx); err != nil {
 			t.Fatalf("Round for attempt %d: %v", i+1, err)
 		}
@@ -1110,4 +1134,299 @@ func TestPollRoundTreatsExistingInfohashAsSuccessWithoutExtraWrites(t *testing.T
 		}
 		checkHandedOff(t, fx)
 	})
+}
+
+func removalRequests(fx *fixture) []recorded {
+	var out []recorded
+	for _, req := range fx.javdbRequests() {
+		if strings.HasSuffix(req.path, "/movie_actions") {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
+func TestPollRoundRemovesListItemOnlyAfterHandoffAndRetriesWithBackoff(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+
+	// Round 1 hands off to qbt. No removal request may happen in the same
+	// round, because the handoff only just succeeded.
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 1: %v", err)
+	}
+	if got := len(removalRequests(fx)); got != 0 {
+		t.Fatalf("round 1 removal requests = %d, want 0 (delete only after handoff)", got)
+	}
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if v.State != store.StateHandedOff || !v.ListRemovalPending {
+		t.Fatalf("version after round 1 = %+v, want handed_off with removal pending", v)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 1 {
+		t.Fatalf("list_removals_pending after round 1 = %v, want 1", got)
+	}
+
+	// Round 2: deletion fails. The flag stays and the next attempt backs off 1m.
+	fx.setNow(fixedNow.Add(15 * time.Minute))
+	fx.javdb.setRemoveFailures(1)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 2: %v", err)
+	}
+	removals := removalRequests(fx)
+	if len(removals) != 1 {
+		t.Fatalf("round 2 removal requests = %d, want 1", len(removals))
+	}
+	if removals[0].method != http.MethodPost || removals[0].path != "/api/v1/lists/k4EVE4/movie_actions" {
+		t.Errorf("removal request = %s %s", removals[0].method, removals[0].path)
+	}
+	if got := removals[0].form["name"]; len(got) != 1 || got[0] != "remove" {
+		t.Errorf("removal form name = %v, want [remove]", got)
+	}
+	if removals[0].form.Get("movie_id") != "movieA" {
+		t.Errorf("removal movie_id = %q, want movieA", removals[0].form.Get("movie_id"))
+	}
+	v, err = fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != store.StateHandedOff || !v.ListRemovalPending {
+		t.Fatalf("version after failed removal = %+v, want handed_off with flag kept", v)
+	}
+	if v.NextAttemptAt == nil {
+		t.Fatal("failed removal did not set next_attempt_at")
+	}
+	if got, want := v.NextAttemptAt.Sub(*fx.clock), time.Minute; got != want {
+		t.Errorf("first removal backoff = %v, want %v", got, want)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 1 {
+		t.Errorf("list_removals_pending after failed removal = %v, want 1", got)
+	}
+
+	// Round 3 before the backoff is due: no removal attempt, only list read.
+	fx.setNow(fixedNow.Add(15*time.Minute + 30*time.Second))
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 3: %v", err)
+	}
+	if got := len(removalRequests(fx)); got != 1 {
+		t.Fatalf("removal requests before backoff due = %d, want still 1", got)
+	}
+
+	// Round 4 at exactly the due time: removal succeeds before the list read.
+	fx.setNow(fixedNow.Add(15*time.Minute + time.Minute))
+	before := len(fx.javdbRequests())
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 4: %v", err)
+	}
+	after := fx.javdbRequests()[before:]
+	if len(after) < 2 {
+		t.Fatalf("round 4 javdb requests = %+v, want removal then list read", after)
+	}
+	if !strings.HasSuffix(after[0].path, "/movie_actions") {
+		t.Errorf("first javdb request of round 4 = %q, want removal before list read", after[0].path)
+	}
+	if after[1].path != "/api/v1/movies/tags" {
+		t.Errorf("second javdb request of round 4 = %q, want list read after removal", after[1].path)
+	}
+	v, err = fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ListRemovalPending || v.NextAttemptAt != nil {
+		t.Fatalf("version after successful removal = %+v, want cleared flag and no next attempt", v)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 0 {
+		t.Errorf("list_removals_pending after successful removal = %v, want 0", got)
+	}
+}
+
+func TestListRemovalNeverSendsRequestBeforeHandoffState(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	// Seed a corrupted row: pending state but removal flag set. The guard
+	// must still refuse to send any deletion request.
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "moviePending", "PEN-001", nil); err != nil {
+		t.Fatal(err)
+	}
+	nextAttempt := fixedNow.Add(time.Hour)
+	if _, err := fx.store.CreateVersion(ctx, store.Version{
+		Infohash:           hashA,
+		MovieID:            "moviePending",
+		Source:             store.SourceJavDBMagnet,
+		State:              store.StatePending,
+		NextAttemptAt:      &nextAttempt,
+		ListRemovalPending: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if got := len(removalRequests(fx)); got != 0 {
+		t.Fatalf("removal requests before handoff = %d, want 0", got)
+	}
+	v, err := fx.store.VersionByMovieID(ctx, "moviePending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != store.StatePending || !v.ListRemovalPending {
+		t.Fatalf("pending version changed: %+v", v)
+	}
+}
+
+func TestListRemovalFailureRetriesUnlimitedWithCappedBackoff(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	seedVersion(t, fx.store, "movieA", "ABC-001", hashA, store.StatePending)
+	if _, err := fx.store.UpdateVersionHandedOff(ctx, hashA, true); err != nil {
+		t.Fatal(err)
+	}
+	fx.javdb.setRemoveFailures(8)
+
+	wantDelays := []time.Duration{
+		time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+		16 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute,
+	}
+	now := fixedNow
+	for attempt, wantDelay := range wantDelays {
+		fx.setNow(now)
+		if err := fx.loop.Round(ctx); err != nil {
+			t.Fatalf("Round %d: %v", attempt+1, err)
+		}
+		v, err := fx.store.VersionByMovieID(ctx, "movieA")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.State != store.StateHandedOff || !v.ListRemovalPending {
+			t.Fatalf("attempt %d left version %+v, want still handed_off and pending", attempt+1, v)
+		}
+		if v.NextAttemptAt == nil {
+			t.Fatalf("attempt %d did not record backoff", attempt+1)
+		}
+		if got := v.NextAttemptAt.Sub(now); got != wantDelay {
+			t.Errorf("attempt %d backoff = %v, want %v", attempt+1, got, wantDelay)
+		}
+		if got := len(removalRequests(fx)); got != attempt+1 {
+			t.Errorf("attempt %d removal requests = %d, want %d", attempt+1, got, attempt+1)
+		}
+		if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 1 {
+			t.Errorf("attempt %d metric = %v, want 1", attempt+1, got)
+		}
+		now = *v.NextAttemptAt
+	}
+
+	// Still retries after far more failures than a normal retry cap.
+	fx.javdb.setRemoveFailures(1)
+	fx.setNow(now)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("final Round: %v", err)
+	}
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != store.StateHandedOff || !v.ListRemovalPending {
+		t.Fatalf("still-failing version = %+v, want handed_off and pending", v)
+	}
+
+	fx.setNow(*v.NextAttemptAt)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("recovery Round: %v", err)
+	}
+	v, err = fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ListRemovalPending {
+		t.Fatalf("version after recovery = %+v, want flag cleared", v)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 0 {
+		t.Errorf("metric after recovery = %v, want 0", got)
+	}
+}
+
+func TestListRemovalNameStaysConstantRemoveAgainstItemContent(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	evilMovieID := "evil&name=delete"
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, evilMovieID, "EVL-001", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.CreateVersion(ctx, store.Version{
+		Infohash: hashA,
+		MovieID:  evilMovieID,
+		Source:   store.SourceJavDBMagnet,
+		State:    store.StateHandedOff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.UpdateVersionHandedOff(ctx, hashA, true); err != nil {
+		t.Fatal(err)
+	}
+	fx.javdb.setItems([]map[string]string{
+		{"id": evilMovieID, "number": "EVL-001"},
+	}, []map[string]string{})
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	removals := removalRequests(fx)
+	if len(removals) != 1 {
+		t.Fatalf("removal requests = %d, want 1", len(removals))
+	}
+	if got := removals[0].form["name"]; len(got) != 1 || got[0] != "remove" {
+		t.Fatalf("form name = %v, want exactly [remove]", got)
+	}
+	if got := removals[0].form.Get("movie_id"); got != evilMovieID {
+		t.Errorf("form movie_id = %q, want %q", got, evilMovieID)
+	}
+}
+
+func TestSubscriptionHandedOffVersionDoesNotProduceRemovalPending(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	sub, err := fx.store.UpsertSubscription(ctx, "actor-1", "note",
+		time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "movieSub", "SUB-001", &sub.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.CreateVersion(ctx, store.Version{
+		Infohash: hashA,
+		MovieID:  "movieSub",
+		Source:   store.SourceJavDBMagnet,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := fx.store.UpdateVersionHandedOff(ctx, hashA, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.ListRemovalPending {
+		t.Fatalf("subscription handed_off version = %+v, want no removal pending", v)
+	}
+	if n, err := fx.store.CountListRemovalsPending(ctx); err != nil || n != 0 {
+		t.Fatalf("removals pending = %d err=%v, want 0", n, err)
+	}
+
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieSub", "number": "SUB-001"},
+	}, []map[string]string{})
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if got := len(removalRequests(fx)); got != 0 {
+		t.Fatalf("subscription version triggered %d removal requests, want 0", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 0 {
+		t.Errorf("list_removals_pending = %v, want 0", got)
+	}
 }

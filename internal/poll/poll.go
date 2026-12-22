@@ -27,6 +27,7 @@ const (
 type JavDB interface {
 	AllListItems(ctx context.Context, listID string) ([]appapi.ListItem, error)
 	Magnets(ctx context.Context, movieID string) ([]appapi.Magnet, error)
+	RemoveFromList(ctx context.Context, listID, movieID string) error
 }
 
 // QBT is the qBittorrent surface a poll round needs.
@@ -48,6 +49,9 @@ type Store interface {
 	GetTask(ctx context.Context, movieID string) (store.Task, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
 	CountListRemovalsPending(ctx context.Context) (int, error)
+	ListDueListRemovals(ctx context.Context, now time.Time) ([]store.Version, error)
+	RecordListRemovalFailure(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
+	ClearVersionListRemoval(ctx context.Context, infohash string) error
 }
 
 // Options are the constructor inputs shared by production and test assembly.
@@ -113,6 +117,11 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		l.metrics.LoopIterations.WithLabelValues(loopName, "ok").Inc()
 		l.metrics.RecordLoopSuccess(loopName, l.nowFn())
 	}()
+
+	if err := l.processListRemovals(ctx); err != nil {
+		return err
+	}
+	l.refreshRemovalBacklog(ctx)
 
 	items, err := l.javdb.AllListItems(ctx, l.listID)
 	if err != nil {
@@ -410,6 +419,78 @@ func hasMagnetHash(magnets []appapi.Magnet, hash string) bool {
 		}
 	}
 	return false
+}
+
+func (l *Loop) processListRemovals(ctx context.Context) error {
+	versions, err := l.store.ListDueListRemovals(ctx, l.nowFn())
+	if err != nil {
+		l.logger.Error("poll list due removals failed", "loop", loopName, "error", err.Error())
+		return fmt.Errorf("poll list due removals: %w", err)
+	}
+	for _, v := range versions {
+		if err := l.javdb.RemoveFromList(ctx, l.listID, v.MovieID); err != nil {
+			l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+			next := l.nowFn().Add(removalBackoff(v.Attempts))
+			if _, recErr := l.store.RecordListRemovalFailure(ctx, v.Infohash, err.Error(), next); recErr != nil {
+				l.logger.Error("poll record list removal failure failed",
+					"loop", loopName,
+					"movie_id", v.MovieID,
+					"infohash", v.Infohash,
+					"error", recErr.Error(),
+				)
+				return fmt.Errorf("poll record list removal failure %s: %w", v.Infohash, recErr)
+			}
+			l.logger.Error("poll list removal failed",
+				"loop", loopName,
+				"movie_id", v.MovieID,
+				"infohash", v.Infohash,
+				"attempt", v.Attempts+1,
+				"error_code", appapi.Classify(err),
+				"error", err.Error(),
+			)
+			continue
+		}
+		l.metrics.RecordUpstream("javdb", "ok")
+		if err := l.store.ClearVersionListRemoval(ctx, v.Infohash); err != nil {
+			l.logger.Error("poll clear list removal failed",
+				"loop", loopName,
+				"movie_id", v.MovieID,
+				"infohash", v.Infohash,
+				"error", err.Error(),
+			)
+			return fmt.Errorf("poll clear list removal %s: %w", v.Infohash, err)
+		}
+		l.logger.Debug("poll list item removed",
+			"loop", loopName,
+			"movie_id", v.MovieID,
+			"infohash", v.Infohash,
+		)
+	}
+	return nil
+}
+
+// removalBackoff starts at 1m and doubles up to 30m for each prior failure.
+func removalBackoff(attempts int) time.Duration {
+	if attempts < 0 {
+		attempts = 0
+	}
+	delay := time.Minute
+	for i := 0; i < attempts && delay < 30*time.Minute; i++ {
+		delay *= 2
+	}
+	if delay > 30*time.Minute {
+		delay = 30 * time.Minute
+	}
+	return delay
+}
+
+func (l *Loop) refreshRemovalBacklog(ctx context.Context) {
+	removals, err := l.store.CountListRemovalsPending(ctx)
+	if err != nil {
+		l.logger.Warn("poll removal backlog failed", "loop", loopName, "error", err.Error())
+		return
+	}
+	l.metrics.ListRemovalsPending.Set(float64(removals))
 }
 
 func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, error) {
