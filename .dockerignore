@@ -1,0 +1,11 @@
+.git
+.github
+.pi
+bin
+dist
+out
+probe-out
+*.test
+*.token
+config.yaml
+config.local.yaml
