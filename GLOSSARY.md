@@ -73,7 +73,7 @@ _Avoid_: 副本、分盘（那是同一部里的多个文件，见番号目录�
 _Avoid_: 下载中、加工中、已入库（都是别人的状态；本项目不知道也不关心下没下完）
 
 **加种** (Add)：
-把候选交给 qBittorrent 的动作：显式 savepath、固定 category，不打状态 tag。
+把候选交给 qBittorrent 的动作：固定 category=jav、不传 savepath、不打状态 tag。
 _Avoid_: 推送、投递、下发
 
 **交出去** (Handoff)：
@@ -91,7 +91,7 @@ _Avoid_: 接口、集成、回调
 _Avoid_: savepath 键（配置里没有这个键）、下载目录（那只在 oh-my-mdc 里成立）
 
 **不碰文件** (Never touches files)：
-本项目不读、不写、不移动、不硬链任何媒体文件。它唯一知道文件系统的地方，就是配置里那条 savepath。
+本项目不读、不写、不移动、不硬链任何媒体文件、也不传 savepath。它甚至不知道文件落在哪里——落点归 qbt 里 category 的 `save_path` 管。
 _Avoid_: 整理、落盘、入库
 
 ## Language · 运行

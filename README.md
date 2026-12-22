@@ -9,7 +9,7 @@
 ```
 JavDB 想看清单（轮询）／女优订阅（只追新）
   → 定源（M-Team 私种优先，JavDB 磁力兜底）
-  → 加种（qBittorrent：category=av，显式 savepath）
+  → 加种（qBittorrent：category=jav，不传 savepath，不打 tag）
   → 删清单项（恒在加种成功之后）
   ────────────────────────────── 交出去，本项目到此为止
 qBittorrent：下到 incomplete/，完成时自己移到 completed/av/
