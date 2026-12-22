@@ -27,6 +27,8 @@ const (
 // JavDB is the upstream surface a subscription round needs.
 type JavDB interface {
 	ActressWorks(ctx context.Context, actorID string, page int) ([]appapi.ActressWork, error)
+	Detail(ctx context.Context, movieID string) (appapi.MovieDetail, error)
+	TagVocabulary(ctx context.Context, tagType int) ([]appapi.Tag, error)
 	Magnets(ctx context.Context, movieID string) ([]appapi.Magnet, error)
 }
 
@@ -56,6 +58,7 @@ type Store interface {
 	RecordVersionTransientError(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
 	UpdateVersionFailed(ctx context.Context, infohash, lastError string) (store.Version, error)
 	ListDuePendingVersions(ctx context.Context, now time.Time) ([]store.Version, error)
+	InsertSkip(ctx context.Context, subscriptionID int64, movieID, number, title string, releaseDate *time.Time, reason string) (bool, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
 	CountListRemovalsPending(ctx context.Context) (int, error)
 }
@@ -87,6 +90,7 @@ type Loop struct {
 	logger        *slog.Logger
 	nowFn         func() time.Time
 	enqueuer      *enqueue.Enqueuer
+	screen        *screenRules
 }
 
 // New constructs a subscription loop.
@@ -182,6 +186,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 
 	handedOff := 0
 	waitingForMagnet := 0
+	skipped := 0
 	remaining := 0
 	if l.maxPerRound > 0 {
 		remaining = l.maxPerRound
@@ -192,6 +197,8 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	}
 	handedOff = retried
 	processed := map[string]bool{}
+	screenResolved := false
+	var screen *screenRules
 	for _, item := range fetched {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
@@ -221,6 +228,59 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			continue
 		}
 
+		if !screenResolved {
+			screenResolved = true
+			screen = l.resolveScreen(ctx)
+		}
+		if screen != nil {
+			detail, err := l.javdb.Detail(ctx, work.MovieID)
+			if err != nil {
+				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				l.logger.Error("subscription read detail failed",
+					"loop", loopName,
+					"subscription_id", sub.ID,
+					"movie_id", work.MovieID,
+					"number", work.Number,
+					"error_code", appapi.Classify(err),
+					"error", err.Error(),
+				)
+				continue
+			}
+			l.metrics.RecordUpstream("javdb", "ok")
+			if reason := screen.match(detail.Tags); reason != "" {
+				number := detail.Number
+				if number == "" {
+					number = work.Number
+				}
+				releaseDate := detailReleaseDate(detail.ReleaseDate, work.ReleaseDate)
+				inserted, err := l.store.InsertSkip(ctx, sub.ID, work.MovieID, number, detail.Title, releaseDate, reason)
+				if err != nil {
+					l.logger.Error("subscription record skip failed",
+						"loop", loopName,
+						"subscription_id", sub.ID,
+						"movie_id", work.MovieID,
+						"number", number,
+						"reason", reason,
+						"error", err.Error(),
+					)
+					return fmt.Errorf("subscription record skip %s: %w", work.MovieID, err)
+				}
+				skipped++
+				if inserted {
+					l.metrics.IncSkip(reason)
+				}
+				l.logger.Debug("subscription work skipped",
+					"loop", loopName,
+					"subscription_id", sub.ID,
+					"movie_id", work.MovieID,
+					"number", number,
+					"title", detail.Title,
+					"reason", reason,
+				)
+				continue
+			}
+		}
+
 		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
 			MovieID:        work.MovieID,
 			Number:         work.Number,
@@ -243,6 +303,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		"seen", seen,
 		"handed_off", handedOff,
 		"waiting_for_magnet", waitingForMagnet,
+		"skipped", skipped,
 	)
 	return nil
 }
