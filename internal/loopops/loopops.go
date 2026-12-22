@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 )
 
 const (
@@ -31,6 +33,49 @@ func Backoff(attempt int) time.Duration {
 		return backoffMax
 	}
 	return delay
+}
+
+// RoundOptions are the loop-level inputs the shared Round wrapper needs.
+type RoundOptions struct {
+	Loop    string
+	Metrics *obs.Metrics
+	Pause   *pause.Controller
+	Now     func() time.Time
+}
+
+// Round runs one loop round under the shared pause guard and metrics wrapper.
+// A paused loop skips the round entirely. An error counts an error iteration and
+// triggers the terminal pause on an auth error; success counts an ok iteration
+// and records the last-success timestamp. When the round itself paused the loop
+// and returned nil, neither iteration counter changes.
+func Round(ctx context.Context, opts RoundOptions, run func(context.Context) error) (err error) {
+	if opts.Pause.Paused() {
+		return nil
+	}
+	defer func() {
+		if opts.Pause.Paused() && err == nil {
+			return
+		}
+		if err != nil {
+			opts.Metrics.LoopIterations.WithLabelValues(opts.Loop, "error").Inc()
+			if appapi.IsAuthError(err) {
+				opts.Pause.Trigger(opts.Loop, pause.ReasonTokenInvalid, err)
+			}
+			return
+		}
+		opts.Metrics.LoopIterations.WithLabelValues(opts.Loop, "ok").Inc()
+		opts.Metrics.RecordLoopSuccess(opts.Loop, opts.Now())
+	}()
+	return run(ctx)
+}
+
+// ItemLogLevel returns the per-item log level for a loop: info in dry-run mode
+// so every would-be action is visible, debug otherwise.
+func ItemLogLevel(dryRun bool) slog.Level {
+	if dryRun {
+		return slog.LevelInfo
+	}
+	return slog.LevelDebug
 }
 
 // RecordUpstreamError counts a failed upstream request as permanent or transient.
