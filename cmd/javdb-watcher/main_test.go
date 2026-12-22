@@ -317,16 +317,44 @@ func editConfig(t *testing.T, content string, edits map[string]map[string]string
 	return buf.String()
 }
 
-func startupConfig(t *testing.T, content, qbtURL string) string {
+func freeAddr(t *testing.T) string {
 	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func startupConfig(t *testing.T, content, qbtURL string) (string, string) {
+	t.Helper()
+	addr := freeAddr(t)
 	edits := map[string]map[string]string{
 		"loop": {"poll": "0", "subscription": "0"},
-		"http": {"metrics_listen": "127.0.0.1:0"},
+		"http": {"metrics_listen": addr},
 	}
 	if qbtURL != "" {
 		edits["qbt"] = map[string]string{"url": qbtURL}
 	}
-	return editConfig(t, content, edits)
+	return editConfig(t, content, edits), addr
+}
+
+func waitForMetricsReady(t *testing.T, p *binaryProcess, addr string) {
+	t.Helper()
+	waitFor(t, 10*time.Second, "binary /metrics endpoint", func() bool {
+		if !p.alive() {
+			code, raw := p.waitExit(time.Second)
+			t.Fatalf("binary exited before /metrics served (code %d):\n%s", code, raw)
+		}
+		resp, err := http.Get("http://" + addr + "/metrics")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	})
 }
 
 func runBinaryWithJavDB(t *testing.T, srv *httptest.Server, config string, env map[string]string) (int, string, []map[string]any) {
@@ -339,7 +367,8 @@ func runBinaryWithJavDBAndQBT(t *testing.T, srv *httptest.Server, qbtURL, config
 	t.Helper()
 	envCopy := cloneEnv(env)
 	envCopy["JW_JAVDB_HOST"] = srv.URL
-	path := writeConfig(t, startupConfig(t, config, qbtURL))
+	cfg, _ := startupConfig(t, config, qbtURL)
+	path := writeConfig(t, cfg)
 	return runBinary(t, path, envCopy)
 }
 
@@ -347,9 +376,10 @@ func runBinaryStartupOK(t *testing.T, srv *httptest.Server, qbtURL, config strin
 	t.Helper()
 	envCopy := cloneEnv(env)
 	envCopy["JW_JAVDB_HOST"] = srv.URL
-	path := writeConfig(t, startupConfig(t, config, qbtURL))
+	cfg, addr := startupConfig(t, config, qbtURL)
+	path := writeConfig(t, cfg)
 	p := startBinary(t, []string{"-config", path}, envCopy)
-	waitForStarted(t, p)
+	waitForMetricsReady(t, p, addr)
 	raw := p.stop()
 	return raw, parseLogLines(raw)
 }
@@ -360,9 +390,10 @@ func startupBinaryMetrics(t *testing.T, config string, env map[string]string) (s
 	_, qbtSrv := newFakeQBTLoginOK(t)
 	envCopy := cloneEnv(env)
 	envCopy["JW_JAVDB_HOST"] = javdbSrv.URL
-	path := writeConfig(t, startupConfig(t, config, qbtSrv.URL))
+	cfg, addr := startupConfig(t, config, qbtSrv.URL)
+	path := writeConfig(t, cfg)
 	p := startBinary(t, []string{"-config", path}, envCopy)
-	addr := waitForStarted(t, p)
+	waitForMetricsReady(t, p, addr)
 	metricsText := scrapeMetrics(t, addr)
 	raw := p.stop()
 	return metricsText, raw, parseLogLines(raw)
@@ -1126,7 +1157,8 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 		"JW_DATABASE_URL": proxyDSN,
 		"JW_JAVDB_HOST":   srv.URL,
 	}
-	path := writeConfig(t, startupConfig(t, validConfig, qbtSrv.URL))
+	cfg, addr := startupConfig(t, validConfig, qbtSrv.URL)
+	path := writeConfig(t, cfg)
 	p := startBinary(t, []string{"-config", path}, env)
 
 	select {
@@ -1135,9 +1167,8 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 		t.Fatal("binary never attempted Postgres startup connection")
 	}
 	release()
-	waitForStarted(t, p)
-	raw := p.stop()
-	_ = raw
+	waitForMetricsReady(t, p, addr)
+	p.stop()
 	var exists bool
 	if err := admin.QueryRow(context.Background(), `
 		SELECT EXISTS (

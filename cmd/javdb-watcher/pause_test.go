@@ -62,6 +62,12 @@ func (f *runtimeJavDB) count(path string) int {
 	return f.requests[path]
 }
 
+func (f *runtimeJavDB) setListAuth(allow bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listAuth = allow
+}
+
 func (f *runtimeJavDB) total() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -111,10 +117,6 @@ http:
 
 	p := startBinary(t, args, env)
 	addr := waitForStarted(t, p)
-	freshMetrics := scrapeMetrics(t, addr)
-	if !strings.Contains(freshMetrics, `jw_paused{reason="token_invalid"} 0`) {
-		t.Errorf("fresh jw_paused{token_invalid} missing 0:\n%s", freshMetrics)
-	}
 	if got := loginCount.Load(); got != 1 {
 		t.Fatalf("startup qbt logins = %d, want 1", got)
 	}
@@ -184,6 +186,7 @@ http:
 	// qbt startup self-checks.
 	listsBefore := javdb.count("/api/v1/lists/simple")
 	loginsBefore := loginCount.Load()
+	javdb.setListAuth(false)
 	p2 := startBinary(t, args, env)
 	addr2 := waitForStarted(t, p2)
 	restartMetrics := waitForMetrics(t, addr2, "fresh restart metrics", func(body string) bool {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -27,27 +26,10 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/subscribe"
 )
 
-var (
-	connectBudget            = 60 * time.Second
-	javdbHost                = appapi.DefaultHost
-	mteamHost                = mteam.DefaultHost
-	qbtURLOverride           = ""
-	logOutput      io.Writer = os.Stdout
-)
+const defaultConnectBudget = 60 * time.Second
 
 func main() {
 	os.Exit(runServe(os.Args[1:], os.LookupEnv))
-}
-
-// run performs startup checks only and returns the resulting exit code. The
-// binary entry point runServe uses the same startup path before serving.
-func run(args []string, lookupEnv func(string) (string, bool)) int {
-	a, code := startup(args, lookupEnv)
-	if code != 0 {
-		return code
-	}
-	a.store.Close()
-	return 0
 }
 
 type app struct {
@@ -84,9 +66,9 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	}
 	var handler slog.Handler
 	if cfg.Log.Format == "text" {
-		handler = slog.NewTextHandler(logOutput, handlerOpts)
+		handler = slog.NewTextHandler(os.Stdout, handlerOpts)
 	} else {
-		handler = slog.NewJSONHandler(logOutput, handlerOpts)
+		handler = slog.NewJSONHandler(os.Stdout, handlerOpts)
 	}
 	logger := slog.New(handler)
 
@@ -105,6 +87,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	paused := pause.New(metrics, logger)
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
+	mteamHost := envOverride(lookupEnv, "JW_MTEAM_HOST", mteam.DefaultHost)
 	var mteamClient poll.MTeam
 	if mteamConfigured {
 		mteamClient = mteam.New(mteam.Options{
@@ -118,6 +101,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false)
 	}
 
+	javdbHost := envOverride(lookupEnv, "JW_JAVDB_HOST", appapi.DefaultHost)
 	client := &appapi.Client{
 		Host:     javdbHost,
 		Token:    cfg.JavDBToken,
@@ -129,18 +113,14 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		return nil, 1
 	}
 
-	st, err := store.Open(context.Background(), cfg.DatabaseURL, connectBudget)
+	st, err := store.Open(context.Background(), cfg.DatabaseURL, databaseConnectBudget(lookupEnv))
 	if err != nil {
 		logger.Error("database startup failed", "field", "JW_DATABASE_URL", "reason", err.Error())
 		logger.Error("startup checks failed", "invalid", 1)
 		return nil, 1
 	}
 
-	qbtURL := cfg.QBT.URL
-	if qbtURLOverride != "" {
-		qbtURL = qbtURLOverride
-	}
-	qbtClient := qbittorrent.NewClient(qbtURL, cfg.QBT.Username, cfg.QBTPassword, nil)
+	qbtClient := qbittorrent.NewClient(cfg.QBT.URL, cfg.QBT.Username, cfg.QBTPassword, nil)
 	if err := qbtClient.Login(context.Background()); err != nil {
 		logger.Error("qBittorrent login failed", "field", "qbt", "reason", err.Error())
 		logger.Error("startup checks failed", "invalid", 1)
@@ -350,6 +330,27 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, logge
 		"list_count", len(lists),
 	)
 	return false
+}
+
+// envOverride reads an optional operational override; empty or unset keeps
+// the default. Tests use the same binary-level entry points to point at fake
+// upstreams instead of package globals.
+func envOverride(lookupEnv func(string) (string, bool), key, fallback string) string {
+	if value, ok := lookupEnv(key); ok {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return fallback
+}
+
+func databaseConnectBudget(lookupEnv func(string) (string, bool)) time.Duration {
+	if value, ok := lookupEnv("JW_DATABASE_CONNECT_BUDGET"); ok {
+		if d, err := time.ParseDuration(strings.TrimSpace(value)); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultConnectBudget
 }
 
 func parseLogLevel(level string) slog.Level {
