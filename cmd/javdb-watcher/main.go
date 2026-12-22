@@ -18,6 +18,7 @@ import (
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/config"
+	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
@@ -27,6 +28,7 @@ import (
 var (
 	connectBudget            = 60 * time.Second
 	javdbHost                = appapi.DefaultHost
+	mteamHost                = mteam.DefaultHost
 	qbtURLOverride           = ""
 	logOutput      io.Writer = os.Stdout
 )
@@ -51,6 +53,7 @@ type app struct {
 	logger  *slog.Logger
 	store   *store.Store
 	javdb   *appapi.Client
+	mteam   poll.MTeam
 	qbt     *qbittorrent.Client
 	metrics *obs.Metrics
 }
@@ -95,7 +98,16 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	metrics := obs.New()
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
-	if !mteamConfigured {
+	var mteamClient poll.MTeam
+	if mteamConfigured {
+		mteamClient = mteam.New(mteam.Options{
+			Host:   mteamHost,
+			APIKey: cfg.MTeamAPIKey,
+			Observer: func(result string) {
+				metrics.RecordUpstream("mteam", result)
+			},
+		})
+	} else {
 		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false)
 	}
 
@@ -135,6 +147,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		logger:  logger,
 		store:   st,
 		javdb:   client,
+		mteam:   mteamClient,
 		qbt:     qbtClient,
 		metrics: metrics,
 	}, 0
@@ -161,6 +174,7 @@ func newRuntimeApp(a *app) *runtimeApp {
 			Category:    a.cfg.QBT.Category,
 			MaxPerRound: a.cfg.Loop.MaxPerRound,
 			JavDB:       a.javdb,
+			MTeam:       a.mteam,
 			QBT:         a.qbt,
 			Store:       a.store,
 			Metrics:     a.metrics,
