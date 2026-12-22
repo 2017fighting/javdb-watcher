@@ -15,6 +15,7 @@ func main() {
 
 	cfg, errs := config.Load(*configPath, os.LookupEnv)
 	handlerOpts := &slog.HandlerOptions{
+		Level: parseLogLevel(cfg.Log.Level),
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
 			if attr.Key == slog.LevelKey {
 				if level, ok := attr.Value.Any().(slog.Level); ok {
@@ -24,7 +25,13 @@ func main() {
 			return attr
 		},
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, handlerOpts))
+	var handler slog.Handler
+	if cfg.Log.Format == "text" {
+		handler = slog.NewTextHandler(os.Stdout, handlerOpts)
+	} else {
+		handler = slog.NewJSONHandler(os.Stdout, handlerOpts)
+	}
+	logger := slog.New(handler)
 
 	if len(errs) > 0 {
 		for _, err := range errs {
@@ -35,4 +42,17 @@ func main() {
 	}
 
 	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format)
+}
+
+func parseLogLevel(level string) slog.Level {
+	switch level {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }

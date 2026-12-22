@@ -624,3 +624,100 @@ log:
 		})
 	}
 }
+
+func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
+	t.Run("default json", func(t *testing.T) {
+		code, raw, logs := runBinary(t, writeConfig(t, validConfig), validEnv())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		found := false
+		for _, log := range logs {
+			if log["msg"] == "configuration loaded" && log["log_format"] == "json" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing JSON configuration loaded log; output:\n%s", raw)
+		}
+	})
+
+	t.Run("text", func(t *testing.T) {
+		config := validConfig + `log:
+  format: text
+`
+		code, raw, _ := runBinary(t, writeConfig(t, config), validEnv())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+			t.Fatalf("text format logged JSON:\n%s", raw)
+		}
+		for _, want := range []string{`msg="configuration loaded"`, "log_format=text", "log_level=info"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("output missing %q:\n%s", want, raw)
+			}
+		}
+	})
+
+	t.Run("text on rejection", func(t *testing.T) {
+		config := `javdb:
+  list_id: k4EVE4
+qbt:
+  url: ftp://qbittorrent.example:8082
+log:
+  format: text
+`
+		code, raw, _ := runBinary(t, writeConfig(t, config), validEnv())
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+			t.Fatalf("text format logged JSON:\n%s", raw)
+		}
+		for _, want := range []string{"level=error", "field=qbt.url", "invalid=1"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("output missing %q:\n%s", want, raw)
+			}
+		}
+	})
+}
+
+func TestSecretsNeverAppearInLogs(t *testing.T) {
+	env := map[string]string{
+		"JW_JAVDB_TOKEN":   "token-secret-value",
+		"JW_DATABASE_URL":  "postgres://user:db-secret-value@db/javdb",
+		"JW_QBT_PASSWORD":  "qbt-secret-value",
+		"JW_MTEAM_API_KEY": "mteam-secret-value",
+	}
+	secrets := []string{"token-secret-value", "db-secret-value", "qbt-secret-value", "mteam-secret-value"}
+
+	t.Run("successful startup", func(t *testing.T) {
+		code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
+			}
+		}
+	})
+
+	t.Run("rejected startup", func(t *testing.T) {
+		envMissingToken := map[string]string{
+			"JW_DATABASE_URL":  env["JW_DATABASE_URL"],
+			"JW_QBT_PASSWORD":  env["JW_QBT_PASSWORD"],
+			"JW_MTEAM_API_KEY": env["JW_MTEAM_API_KEY"],
+		}
+		code, raw, _ := runBinary(t, writeConfig(t, validConfig), envMissingToken)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
+			}
+		}
+	})
+}
