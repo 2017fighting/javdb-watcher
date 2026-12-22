@@ -144,10 +144,12 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		return fmt.Errorf("subscription list: %w", err)
 	}
 
+	type fetchedWork struct {
+		sub  store.Subscription
+		work appapi.ActressWork
+	}
 	seen := 0
-	handedOff := 0
-	waitingForMagnet := 0
-	processed := map[string]bool{}
+	var fetched []fetchedWork
 	for _, sub := range subs {
 		if !sub.Enabled {
 			continue
@@ -167,50 +169,62 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 				return fmt.Errorf("subscription read works %s page %d: %w", sub.ActressActorID, page, err)
 			}
 			l.metrics.RecordUpstream("javdb", "ok")
+			seen += len(works)
 			for _, work := range works {
-				seen++
-				if workBeforeFloor(work.ReleaseDate, sub.FloorDate) {
-					l.logger.Debug("subscription work before floor",
-						"loop", loopName,
-						"movie_id", work.MovieID,
-						"number", work.Number,
-						"release_date", dateKey(work.ReleaseDate),
-						"floor_date", dateKey(sub.FloorDate),
-					)
-					continue
-				}
-				if processed[work.MovieID] {
-					continue
-				}
-				processed[work.MovieID] = true
-
-				if l.hasRecord(ctx, work.MovieID) {
-					l.logger.Debug("subscription work already recorded",
-						"loop", loopName,
-						"movie_id", work.MovieID,
-						"number", work.Number,
-					)
-					continue
-				}
-
-				outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
-					MovieID:        work.MovieID,
-					Number:         work.Number,
-					SubscriptionID: &sub.ID,
-				})
-				if err != nil {
-					return err
-				}
-				switch outcome {
-				case enqueue.OutcomeHandedOff:
-					handedOff++
-				case enqueue.OutcomeWaitingForMagnet:
-					waitingForMagnet++
-				}
+				fetched = append(fetched, fetchedWork{sub: sub, work: work})
 			}
 		}
 	}
 
+	handedOff := 0
+	waitingForMagnet := 0
+	processed := map[string]bool{}
+	for _, item := range fetched {
+		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
+			break
+		}
+		sub, work := item.sub, item.work
+		if workBeforeFloor(work.ReleaseDate, sub.FloorDate) {
+			l.logger.Debug("subscription work before floor",
+				"loop", loopName,
+				"movie_id", work.MovieID,
+				"number", work.Number,
+				"release_date", dateKey(work.ReleaseDate),
+				"floor_date", dateKey(sub.FloorDate),
+			)
+			continue
+		}
+		if processed[work.MovieID] {
+			continue
+		}
+		processed[work.MovieID] = true
+
+		if l.hasRecord(ctx, work.MovieID) {
+			l.logger.Debug("subscription work already recorded",
+				"loop", loopName,
+				"movie_id", work.MovieID,
+				"number", work.Number,
+			)
+			continue
+		}
+
+		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+			MovieID:        work.MovieID,
+			Number:         work.Number,
+			SubscriptionID: &sub.ID,
+		})
+		if err != nil {
+			return err
+		}
+		switch outcome {
+		case enqueue.OutcomeHandedOff:
+			handedOff++
+		case enqueue.OutcomeWaitingForMagnet:
+			waitingForMagnet++
+		}
+	}
+
+	l.refreshBacklog(ctx)
 	l.logger.Info("subscription round summary",
 		"loop", loopName,
 		"seen", seen,
@@ -218,6 +232,27 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		"waiting_for_magnet", waitingForMagnet,
 	)
 	return nil
+}
+
+func (l *Loop) refreshBacklog(ctx context.Context) {
+	pending, oldest, err := l.store.PendingVersionStats(ctx)
+	if err != nil {
+		l.logger.Warn("subscription pending stats failed", "loop", loopName, "error", err.Error())
+		return
+	}
+	age := time.Duration(0)
+	if oldest != nil {
+		age = l.nowFn().Sub(*oldest)
+		if age < 0 {
+			age = 0
+		}
+	}
+	removals, err := l.store.CountListRemovalsPending(ctx)
+	if err != nil {
+		l.logger.Warn("subscription removal backlog failed", "loop", loopName, "error", err.Error())
+		return
+	}
+	l.metrics.SetBacklog(pending, age, removals)
 }
 
 func (l *Loop) hasRecord(ctx context.Context, movieID string) bool {
