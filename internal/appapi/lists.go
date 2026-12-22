@@ -77,7 +77,7 @@ func (c *Client) listPages(ctx context.Context) ([]listSimple, error) {
 		var env listEnvelope
 		if err := c.GetJSON(ctx, "/api/v1/lists/simple",
 			url.Values{"page": {fmt.Sprint(page)}}, &env); err != nil {
-			return nil, fmt.Errorf("取清单列表第 %d 页: %w", page, err)
+			return nil, fmt.Errorf("取清单第 %d 页: %w", page, err)
 		}
 		if len(env.Lists) == 0 {
 			return out, nil

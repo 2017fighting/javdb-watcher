@@ -175,21 +175,25 @@ http:
 		t.Fatalf("startup(--dry-run) code = %d, want 0; output:\n%s", code, logBuf.String())
 	}
 	rt := newRuntimeApp(a)
+	rt.clock = newManualClock()
+	rounds := make(chan string, 4)
+	rt.onRoundDone = func(loop string) { rounds <- loop }
 	if err := rt.start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	// Wait until both loops finish their first round.
-	deadline := time.Now().Add(5 * time.Second)
-	var metricsText string
-	for time.Now().Before(deadline) {
-		metricsText = scrapeMetrics(t, addr)
-		if strings.Contains(metricsText, `jw_loop_iterations_total{loop="poll",result="ok"} 1`) &&
-			strings.Contains(metricsText, `jw_loop_iterations_total{loop="subscription",result="ok"} 1`) {
-			break
+	finished := map[string]bool{}
+	timeout := time.After(5 * time.Second)
+	for len(finished) < 2 {
+		select {
+		case loop := <-rounds:
+			finished[loop] = true
+		case <-timeout:
+			t.Fatalf("loops did not finish first round (finished=%v); logs:\n%s", finished, logBuf.String())
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
+	metricsText := scrapeMetrics(t, addr)
 
 	if !strings.Contains(metricsText, "jw_dry_run 1\n") {
 		t.Errorf("expected jw_dry_run 1 in /metrics, got:\n%s", metricsText)

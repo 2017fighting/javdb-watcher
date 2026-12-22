@@ -254,9 +254,6 @@ func TestRealPostgresStoreRoundTripAndUniqueness(t *testing.T) {
 	if n, err := st.CountListRemovalsPending(ctx); err != nil || n != 1 {
 		t.Fatalf("removal pending count: n=%d err=%v", n, err)
 	}
-	if list, err := st.ListVersionsPendingListRemoval(ctx); err != nil || len(list) != 1 || list[0].MovieID != "movie-a" {
-		t.Fatalf("pending removals: %v err=%v", list, err)
-	}
 	if err := st.ClearVersionListRemoval(ctx, v.Infohash); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +315,7 @@ func TestConnectRetriesUntilPostgresRecovers(t *testing.T) {
 	_, _, dsn := storetest.NewSchema(t)
 	baseDSN := storetest.BaseDSN()
 
-	proxyAddr, release := startDelayedProxy(t, postgresHostPort(t, baseDSN))
+	proxyAddr, release, rejected := startDelayedProxy(t, postgresHostPort(t, baseDSN))
 	defer release()
 
 	u, err := url.Parse(dsn)
@@ -337,7 +334,12 @@ func TestConnectRetriesUntilPostgresRecovers(t *testing.T) {
 		done <- err
 	}()
 
-	time.Sleep(150 * time.Millisecond)
+	select {
+	case <-rejected:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("Open never attempted to connect before Postgres became available")
+	}
 	release()
 
 	select {
@@ -359,7 +361,7 @@ func postgresHostPort(t *testing.T, dsn string) string {
 	return net.JoinHostPort(cfg.ConnConfig.Host, strconv.Itoa(int(cfg.ConnConfig.Port)))
 }
 
-func startDelayedProxy(t *testing.T, target string) (addr string, release func()) {
+func startDelayedProxy(t *testing.T, target string) (addr string, release func(), rejected <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -368,6 +370,7 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 	t.Cleanup(func() { _ = ln.Close() })
 	var ready atomic.Bool
 	release = func() { ready.Store(true) }
+	rejectedCh := make(chan struct{}, 1)
 
 	go func() {
 		for {
@@ -376,6 +379,10 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 				return
 			}
 			if !ready.Load() {
+				select {
+				case rejectedCh <- struct{}{}:
+				default:
+				}
 				_ = conn.Close()
 				continue
 			}
@@ -391,7 +398,7 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 			}(conn)
 		}
 	}()
-	return ln.Addr().String(), release
+	return ln.Addr().String(), release, rejectedCh
 }
 
 func TestConnectBudgetExhausted(t *testing.T) {

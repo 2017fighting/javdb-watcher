@@ -83,14 +83,6 @@ func (s *Store) ListDuePendingVersions(ctx context.Context, now time.Time) ([]Ve
 	`, now)
 }
 
-func (s *Store) ListVersionsPendingListRemoval(ctx context.Context) ([]Version, error) {
-	return s.queryVersions(ctx, `
-		SELECT `+versionColumns+` FROM version
-		WHERE list_removal_pending
-		ORDER BY created_at, infohash
-	`)
-}
-
 // ListDueListRemovals returns handed-off list versions whose pending removal
 // is due at now. A pending version never qualifies even if its flag was set
 // by mistake: deletion always follows a successful handoff.

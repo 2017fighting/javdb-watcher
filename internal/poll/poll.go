@@ -143,7 +143,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
 			if appapi.IsAuthError(err) {
-				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
 			}
 			return
 		}
@@ -171,7 +171,7 @@ func (l *Loop) round(ctx context.Context) error {
 		l.listErrors++
 		if l.listErrors >= 3 {
 			pauseErr := fmt.Errorf("poll read list failed 3 consecutive rounds: %w", err)
-			l.pause.Trigger(pause.ReasonListGone, pauseErr)
+			l.pause.Trigger(loopName, pause.ReasonListGone, pauseErr)
 			return pauseErr
 		}
 		l.logger.Error("poll read list failed", "loop", loopName, "error_code", appapi.Classify(err), "error", err.Error(), "consecutive_failures", l.listErrors)

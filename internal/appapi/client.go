@@ -1,6 +1,6 @@
 // Package appapi 是 JavDB 官方 App 私有 JSON API 的传输层。
 //
-// 整体移植自 javdb_rss（MIT License）的 internal/appapi（规格 §2 移植清单、§5.1），
+// 整体移植自 javdb_rss（MIT License）的 internal/appapi（规格 §5.1），
 // 于 #51 迁到 X-JD v2 协议。这一层刻意**只放实测确认过的传输事实**，不放任何业务规则：
 //
 //   - 签名是**请求头**（`x-jd-sign` 等），不是查询参数；密钥是服务端签发给设备的
@@ -132,8 +132,8 @@ func (e *ValidationError) Error() string { return e.Message }
 // AuthError 表示请求被接受但**凭据有问题** —— 签名对了，token 缺失/过期/被顶下线。
 //
 // 单独成一型是因为它需要完全不同的处置：普通 APIError 是「这次没拿到数据」，
-// AuthError 是「去重新导出 token」。规格 §5.1/§9：JWTVerificationError 归 auth，
-// 并挂钩上游 permanent 指标。
+// AuthError 是「去重新导出 token」。JWTVerificationError 归 auth，并计入
+// 规格 §8 的 permanent 结果。
 type AuthError struct {
 	Action  string
 	Message string
@@ -185,9 +185,9 @@ type Client struct {
 	Token string
 	// Identity 是设备与版本信息。
 	Identity Identity
-	// Devices 提供签名用的设备凭据。同一个实例的所有 Client 应共用一份
-	// （见 internal/javdb.Integration）——它是实例级的身份，不是请求级的。
-	// 为零值时退化成「每个 Client 自己登记一台」，只适合一次性调用与测试。
+	// Devices 提供签名用的设备凭据。同一个实例的所有 Client 应共用一份，
+	// 让设备身份在实例内保持一致；为零值时退化成「每个 Client 自己登记一台」，
+	// 只适合一次性调用与测试。
 	Devices *DeviceManager
 	// devicesOnce/fallbackDevices 是 Devices 为空时的懒建一份。
 	devicesOnce     sync.Once
@@ -201,10 +201,8 @@ type Client struct {
 // defaultTransport 是所有 Client 共用的一份 Transport。
 //
 // 为什么必须共用：早先 httpClient() 每次调用都 new 一个 http.Client，等于每个请求
-// 配一份空连接池 —— 于是每条 javdb 请求都得重新走一次 TLS 握手。实测（2026-11，
-// 见 docs/javdb-app-traffic.md）这台机器到上游各镜像域名的握手有 3–35% 的阵发失败率
-// （连接被断，一个响应字节都没有），共用连接池把这类失败从「每请求一次」摊成「每连接一次」，
-// 顺便拿到 net/http 对闲置连接被复用时的自动重试。
+// 配一份空连接池 —— 于是每条 javdb 请求都得重新走一次 TLS 握手。共用连接池让连接
+// 可以复用（同一连接不再重复握手），并保留 net/http 对闲置连接被复用时的自动重试。
 var defaultTransport = &http.Transport{
 	Proxy:               http.ProxyFromEnvironment,
 	DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -218,8 +216,8 @@ var defaultTransport = &http.Transport{
 // defaultHTTPClient 与 defaultTransport 一起构成零值 Client 的默认出口。
 var defaultHTTPClient = &http.Client{Timeout: 20 * time.Second, Transport: defaultTransport}
 
-// 握手期断链期间（上文的 3–35% 窗口）重打两次能把一轮的失败概率压到 ~1%。
-// 上限刻意小：javdb 有并发自帽（规格 §5.1），重试不能变成放大流量。
+// 传输错重打两次，间隔按 retryBase 指数退避；上限刻意小：javdb 有并发自帽
+// （规格 §5.1），重试不能变成放大流量。
 const (
 	maxTransportRetries = 2
 	retryBase           = 400 * time.Millisecond
@@ -355,7 +353,7 @@ func (c *Client) newRequest(ctx context.Context, method, path string, params, fo
 // credentials 取一次签名用的设备凭据。
 //
 // 失败时不再包一层：registerDevice 已经点明是「登记设备」这一步，上游的 action 也
-// 在错误链上（面板靠它们区分「登记被拒 = 协议问题」与「连不上 = 网络」）。
+// 在错误链上，Classify 据此区分「登记被拒 = 协议问题」与「连不上 = 网络」。
 func (c *Client) credentials(ctx context.Context) (Device, error) {
 	return c.deviceManager().Credentials(ctx, c.registerDevice)
 }
@@ -573,10 +571,7 @@ func IsBusinessError(err error) bool {
 	return errors.As(err, &ae) && ae.IsBusiness()
 }
 
-// 稳定的错误分类码（与 settings 的测试错误码同名字面）。
-//
-// 单一真相：javdb 的测试 chip 与 /api/javdb/* 的 HTTP 错误都用这一套，
-// 免得同一个分类在两处各写一遍 switch、将来新增一种错只改到其中一处。
+// 稳定的错误分类码，供日志的 error_code 字段使用。
 const (
 	CodeAuth     = "auth"
 	CodeBusiness = "business"
@@ -618,9 +613,9 @@ func Classify(err error) string {
 
 // IsPermanent 报告一次上游错误是不是**永久**的（重试无用，要人介入/改代码）。
 //
-// 这是规格 §9 的上游指标钩子：`mdc_upstream_requests_total{result="permanent"}`
-// 用它判定，而 `UpstreamCredentialsInvalid` 只数 permanent —— 所以 5xx/429 必须
-// 留在 transient 里：一次 Cloudflare 502 不该伪装成「去换 token」。
+// 这是规格 §8 的上游指标钩子：`jw_upstream_requests_total{result="permanent"}`
+// 用它判定，所以 5xx/429 必须留在 transient 里：一次 Cloudflare 502 不该伪装成
+// 「去换 token」。
 //
 // permanent = 凭据失效（auth，如 JWTVerificationError）或协议/签名不兼容
 // （protocol，如 InvalidSignature）；network 与 5xx/429 是 transient。
