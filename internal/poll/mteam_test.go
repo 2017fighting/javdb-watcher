@@ -21,6 +21,12 @@ const pollTorrentBencode = "d8:announce47:https://tra1.m-team.cc/announce?creden
 
 const pollTorrentHash = "f875b7bedb38e072dde96440fb79e5fc55699d68"
 
+// info keys are deliberately out of canonical order: re-encoding the parsed
+// dictionary would yield pollTorrentHash instead of this raw-slice hash.
+const pollTorrentUnsorted = "d8:announce47:https://tra1.m-team.cc/announce?credential=YWJj4:infod4:name5:a.mp46:lengthi1024e12:piece lengthi16384e6:pieces20:012345678901234567897:privatei1eee"
+
+const pollTorrentUnsortedHash = "a36ef264aacc672dfd3e249608dcafadfe4566a5"
+
 type fakePollMTeam struct {
 	mu           sync.Mutex
 	srv          *httptest.Server
@@ -169,6 +175,17 @@ func TestPollPrefersMTeamTorrentAndAddsItViaMultipart(t *testing.T) {
 	}
 	if got := mteamReqs[0].header.Get("x-api-key"); got != "mteam-key" {
 		t.Errorf("M-Team search x-api-key = %q, want mteam-key", got)
+	}
+	if ua := mteamReqs[0].header.Get("User-Agent"); ua == "" || strings.Contains(strings.ToLower(ua), "curl") {
+		t.Errorf("M-Team search User-Agent = %q, want non-empty without curl", ua)
+	}
+	if got := mteamReqs[0].header.Get("Origin"); got == "" {
+		t.Error("M-Team search missing Origin header")
+	}
+	if mteamReqs[1].path != "/api/torrent/genDlToken" ||
+		mteamReqs[1].header.Get("Content-Type") != "application/x-www-form-urlencoded" ||
+		mteamReqs[1].body != "id=467487" {
+		t.Errorf("genDlToken request = %+v, want form body id=467487", mteamReqs[1])
 	}
 
 	got, err := fx.store.VersionByMovieID(context.Background(), "movieA")
@@ -389,5 +406,32 @@ func TestPollFallsBackToJavDBMagnetWhenMTeamFails(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPollMTeamTorrentInfohashUsesRawInfoBytes(t *testing.T) {
+	fx := newFixture(t, 10)
+	fm := fx.enableMTeam(t)
+	fm.torrent = []byte(pollTorrentUnsorted)
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "SSIS-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 6144, "2026-12-22"))
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	got, err := fx.store.VersionByMovieID(context.Background(), "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if got.Infohash != pollTorrentUnsortedHash {
+		t.Errorf("infohash = %q, want raw info slice sha1 %q", got.Infohash, pollTorrentUnsortedHash)
+	}
+	if got.Source != store.SourceMTeamTorrent || string(got.Payload) != pollTorrentUnsorted {
+		t.Errorf("version = %+v, want mteam_torrent with original payload bytes", got)
+	}
+	if adds := addRequests(fx); len(adds) != 1 {
+		t.Fatalf("qbt add requests = %d, want 1", len(adds))
 	}
 }
