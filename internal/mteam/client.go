@@ -21,15 +21,10 @@ const (
 	maxRedirects       = 10
 )
 
-// httpDoer is the minimal *http.Client surface used by the client.
-type httpDoer interface {
-	Do(*http.Request) (*http.Response, error)
-}
-
 type client struct {
 	baseURL  string
 	apiKey   string
-	http     httpDoer
+	http     *http.Client
 	observer func(string)
 }
 
@@ -268,8 +263,8 @@ func (c *client) cdnClient() *http.Client {
 }
 
 func (c *client) baseClient() *http.Client {
-	if hc, ok := c.http.(*http.Client); ok && hc != nil {
-		cp := *hc
+	if c.http != nil {
+		cp := *c.http
 		if cp.Timeout == 0 {
 			cp.Timeout = defaultHTTPTimeout
 		}

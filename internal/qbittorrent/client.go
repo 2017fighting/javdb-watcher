@@ -6,6 +6,7 @@ package qbittorrent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -175,6 +176,24 @@ func interpretAddResponse(status int, body string) (bool, error) {
 	}
 	if trimmed == "Fails." || strings.Contains(lower, "fail") {
 		return false, &Error{Op: "add", Status: status, Message: trimmed, Permanent: true}
+	}
+	var payload struct {
+		Success *bool  `json:"success"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(trimmed), &payload) == nil && payload.Success != nil {
+		if *payload.Success {
+			return false, nil
+		}
+		message := "qBittorrent add rejected"
+		if payload.Error != "" {
+			message += ": " + payload.Error
+		}
+		msgLower := strings.ToLower(payload.Error)
+		if strings.Contains(msgLower, "already") || strings.Contains(msgLower, "exist") {
+			return true, nil
+		}
+		return false, &Error{Op: "add", Status: status, Message: message, Permanent: true}
 	}
 	return false, &Error{Op: "add", Status: status, Message: trimmed, Permanent: true}
 }

@@ -6,6 +6,7 @@ package mteam
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -15,7 +16,7 @@ const DefaultHost = "https://api.m-team.cc"
 type Options struct {
 	Host   string
 	APIKey string
-	HTTP   httpDoer
+	HTTP   *http.Client
 	// Observer receives one result label per HTTP request: ok, transient or
 	// permanent. It is used to feed jw_upstream_requests_total{upstream="mteam"}.
 	Observer func(result string)
@@ -25,7 +26,7 @@ type Options struct {
 type Integration struct {
 	host     string
 	apiKey   string
-	http     httpDoer
+	http     *http.Client
 	observer func(string)
 }
 

@@ -576,24 +576,35 @@ func startupForMetricsTest(t *testing.T, config string, env map[string]string) (
 }
 
 func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
-	a, raw := startupForMetricsTest(t, validConfig, validEnv())
-	if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 0 {
-		t.Errorf("jw_mteam_configured = %v, want 0", got)
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{name: "missing env key and default disabled", config: validConfig},
+		{name: "enabled but missing env key", config: validConfig + "mteam:\n  enabled: true\n"},
 	}
-	warns := 0
-	for _, line := range parseLogLines(raw) {
-		if line["level"] == "warn" {
-			warns++
-			if !strings.Contains(fmt.Sprint(line["msg"]), "M-Team is not configured") {
-				t.Errorf("unexpected warn: %v", line)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, raw := startupForMetricsTest(t, tc.config, validEnv())
+			if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 0 {
+				t.Errorf("jw_mteam_configured = %v, want 0", got)
 			}
-			if line["mteam_configured"] != false {
-				t.Errorf("warn mteam_configured = %v, want false", line["mteam_configured"])
+			warns := 0
+			for _, line := range parseLogLines(raw) {
+				if line["level"] == "warn" {
+					warns++
+					if !strings.Contains(fmt.Sprint(line["msg"]), "M-Team is not configured") {
+						t.Errorf("unexpected warn: %v", line)
+					}
+					if line["mteam_configured"] != false {
+						t.Errorf("warn mteam_configured = %v, want false", line["mteam_configured"])
+					}
+				}
 			}
-		}
-	}
-	if warns != 1 {
-		t.Errorf("warn count = %d, want exactly 1; output:\n%s", warns, raw)
+			if warns != 1 {
+				t.Errorf("warn count = %d, want exactly 1; output:\n%s", warns, raw)
+			}
+		})
 	}
 }
 
