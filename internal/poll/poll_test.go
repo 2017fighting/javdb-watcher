@@ -239,7 +239,17 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 	}
 	metrics := obs.New()
 	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+			if attr.Key == slog.LevelKey {
+				if level, ok := attr.Value.Any().(slog.Level); ok {
+					attr.Value = slog.StringValue(strings.ToLower(level.String()))
+				}
+			}
+			return attr
+		},
+	}))
 	loop := poll.New(poll.Options{
 		ListID:      "k4EVE4",
 		Category:    "jav",
