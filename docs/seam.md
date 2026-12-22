@@ -12,8 +12,9 @@ qBittorrent  Session\TempPath         = /media/downloads/incomplete   (TempPathE
              Session\DefaultSavePath  = /media/downloads/completed
              完成时：把文件从 incomplete/ 移到 completed/（qbt 自己的动作）
 
-本项目       加种时显式 savepath = /media/downloads/completed/av
-             —— 不靠 category 的 save_path，它是空串（落默认路径，见下「陷阱 1」）
+本项目       加种时只传 category = jav，**不传 savepath**
+             —— 落点由 qbt 里 `jav` 这个 category 的 save_path 决定，
+                它被设为 /media/downloads/completed/av（2026-12-22 建好并实测）
 
 mdc-ng       common.watch_dirs    = [ /media/downloads/completed/av ]
              common.target_folder = /media/jellyfin/jav
@@ -50,11 +51,15 @@ kubectl -n mdcng exec deploy/mdcng -c app -- cat /config/config.json
 也不校验它的落点。** 代价写清：落点由一个本项目不读、不写、不检查的 qbt 设置决定，
 谁改了它、删了它，文件就落到别处，而这边看起来只是「今天没有新片」。
 
-因此这条接缝有一个**前置条件**，它是一次性的运维动作（票据「qbt 侧就位」）：
+因此这条接缝有一个**前置条件**，它是一次性的运维动作（票据「qbt 侧就位」，2026-12-22 **已完成**）：
 
 ```
 qbt 里存在 category `jav`，且它的 save_path = /media/downloads/completed/av
 ```
+
+实测（2026-12-22，建好之后）：加一条 paused 种子、只传 `category=jav`、**不传 savepath**，
+`torrents/info` 回 `save_path = /media/downloads/completed/av`、`state = stoppedDL`，
+且监控目录里没有留下空壳（无元数据 = 不建目录）。
 
 ## 陷阱 2：mdc-ng 不刮存量
 
@@ -67,15 +72,20 @@ mdc-ng 的目录监控**只对新文件的创建做出响应**，监控开启前
    它写进规格的 Known limitations，恢复手段是上游 mdc-ng 的「补刮」。本项目不碰文件，
    所以也修不了——要修就是改变这一刀的位置。
 
-## 陷阱 3：autorun 里有一条死链
+## 陷阱 3：autorun 里曾经挂着一条死链（2026-12-22 已清理）
 
-`app/preferences` 的现值（2026-12-22）：
+`app/preferences` 的历史值里，`autorun_program` 是两条命令拼成的：
 
 ```
-/bin/sh -c "curl 'http://moviepilot.moviepilot.svc.cluster.local:3000/api/v1/transfer/now?token=…'
-            ; curl -fsS -m 10 'http://oh-my-mdc.oh-my-mdc.svc:8080/api/hooks/qbt?ih=%I'"
+/bin/sh -c "curl '<moviepilot 的 transfer/now>' ; curl -fsS -m 10 'http://oh-my-mdc.oh-my-mdc.svc:8080/api/hooks/qbt?ih=%I'"
 ```
 
-第二条指向 **`oh-my-mdc` 命名空间，那个 ns 已经不存在**（oh-my-mdc 已不在生产）。
-它对本项目没有用处——本项目的接缝不需要完成通知——所以处置是**删掉这一条**，
-保留 moviepilot 那条，并且**绝不**把它换成对本项目的调用。见票据「qbt 侧就位」。
+第二条指向 **`oh-my-mdc` 命名空间——那个 ns 早就没了**（oh-my-mdc 已不在生产）。
+它对本项目没有用处：本项目的接缝不需要完成通知。
+
+处置（票据「qbt 侧就位」）：**删掉第二条，moviepilot 那半句逐字保留**，现在是
+`/bin/sh -c "curl '<moviepilot 的 transfer/now>'"`（196 → 120 字符，`oh-my-mdc` 零命中）。
+`autorun_enabled` 与 `autorun_on_torrent_added_enabled` 未动。
+
+**绝不**把它换成对本项目的调用——那是把「接缝是路径」改成「接缝是回调」，
+而 mdc-ng 已经在看目录了。
