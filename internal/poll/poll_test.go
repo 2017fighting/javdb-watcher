@@ -42,12 +42,14 @@ type recorded struct {
 }
 
 type fakeJavDB struct {
-	mu             sync.Mutex
-	srv            *httptest.Server
-	items          map[int][]map[string]string
-	magnets        map[string][]map[string]any
-	removeFailures int
-	requests       []recorded
+	mu                 sync.Mutex
+	srv                *httptest.Server
+	items              map[int][]map[string]string
+	magnets            map[string][]map[string]any
+	removeFailures     int
+	listFailures       int
+	magnetAuthFailures int
+	requests           []recorded
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
@@ -114,9 +116,15 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unexpected filter_by", http.StatusBadRequest)
 			return
 		}
+		f.mu.Lock()
+		if f.listFailures > 0 {
+			f.listFailures--
+			f.mu.Unlock()
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		var page int
 		_, _ = fmt.Sscanf(q.Get("page"), "%d", &page)
-		f.mu.Lock()
 		items := append([]map[string]string(nil), f.items[page]...)
 		f.mu.Unlock()
 		movies := make([]map[string]string, 0, len(items))
@@ -141,8 +149,14 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "missing token", http.StatusUnauthorized)
 			return
 		}
-		movieID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/movies/"), "/magnets")
 		f.mu.Lock()
+		if f.magnetAuthFailures > 0 {
+			f.magnetAuthFailures--
+			f.mu.Unlock()
+			writeJSON(w, map[string]any{"success": 0, "action": "JWTVerificationError", "message": "token invalid", "data": nil})
+			return
+		}
+		movieID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/movies/"), "/magnets")
 		rows := append([]map[string]any(nil), f.magnets[movieID]...)
 		f.mu.Unlock()
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"magnets": rows}})
@@ -163,6 +177,7 @@ type fakeQBT struct {
 	password    string
 	loginFail   bool
 	existing    map[string]bool
+	addStatus   int
 	addResponse string
 	requests    []recorded
 	onAdd       func(form url.Values)
@@ -200,6 +215,7 @@ func (f *fakeQBT) handle(w http.ResponseWriter, r *http.Request) {
 	for k, v := range f.existing {
 		existing[k] = v
 	}
+	addStatus := f.addStatus
 	addResponse := f.addResponse
 	onAdd := f.onAdd
 	f.mu.Unlock()
@@ -236,6 +252,9 @@ func (f *fakeQBT) handle(w http.ResponseWriter, r *http.Request) {
 		if onAdd != nil {
 			onAdd(rec.form)
 		}
+		if addStatus != 0 {
+			w.WriteHeader(addStatus)
+		}
 		_, _ = w.Write([]byte(addResponse))
 	default:
 		http.Error(w, "unexpected path", http.StatusNotFound)
@@ -252,6 +271,31 @@ type fixture struct {
 	metrics *obs.Metrics
 	logs    *bytes.Buffer
 	clock   *time.Time
+}
+
+func (fx *fixture) setNow(t time.Time) {
+	*fx.clock = t
+}
+
+func (fx *fixture) advance(d time.Duration) {
+	*fx.clock = fx.clock.Add(d)
+}
+
+func (f *fakeQBT) setAdd(status int, response string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addStatus = status
+	f.addResponse = response
+}
+
+func (f *fakeQBT) setExisting(hash string, exists bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if exists {
+		f.existing[hash] = true
+		return
+	}
+	delete(f.existing, hash)
 }
 
 func newFixture(t *testing.T, maxPerRound int) *fixture {
@@ -297,10 +341,6 @@ func newFixture(t *testing.T, maxPerRound int) *fixture {
 	}
 	loop := poll.New(opts)
 	return &fixture{loop: loop, opts: opts, store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, clock: &clock}
-}
-
-func (fx *fixture) setNow(t time.Time) {
-	*fx.clock = t
 }
 
 func (fx *fixture) javdbRequests() []recorded {
@@ -775,6 +815,354 @@ func TestPollRoundDuplicateInfohashAcrossMoviesHandsOffOnce(t *testing.T) {
 	}
 }
 
+func TestPollRoundRetriesTransientAddAfterBackoffAndTracksPendingAge(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusServiceUnavailable, "service unavailable")
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round with transient add failure: %v", err)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if v.State != store.StatePending || v.Attempts != 1 || v.LastError == "" {
+		t.Fatalf("transient failure version = %+v, want pending attempts=1 with last_error", v)
+	}
+	wantNext := fixedNow.Add(time.Minute)
+	if v.NextAttemptAt == nil || !v.NextAttemptAt.Equal(wantNext) {
+		t.Fatalf("next_attempt_at = %v, want %s", v.NextAttemptAt, wantNext)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Fatalf("qbt add requests = %d, want 1", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 1 {
+		t.Errorf("add_pending_count = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingOldestAge); got != 0 {
+		t.Errorf("oldest age = %v, want 0 immediately after failure", got)
+	}
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "error" {
+			t.Errorf("transient failure must not log error: %v", line)
+		}
+	}
+
+	// Before next_attempt_at the version is not retried, while its age grows.
+	fx.advance(30 * time.Second)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round before due time: %v", err)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Errorf("qbt add requests before due = %d, want 1 (no retry)", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 1 {
+		t.Errorf("add_pending_count before due = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingOldestAge); got != 30 {
+		t.Errorf("oldest age after 30s = %v, want 30", got)
+	}
+	if v, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatal(err)
+	} else if v.Attempts != 1 || v.NextAttemptAt == nil || !v.NextAttemptAt.Equal(wantNext) {
+		t.Errorf("version changed before due: %+v", v)
+	}
+
+	// At due time the retry succeeds and pending metrics reset to zero.
+	fx.advance(30 * time.Second)
+	fx.qbt.setAdd(0, "Ok.")
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round at due time: %v", err)
+	}
+	v, err = fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != store.StateHandedOff || !v.ListRemovalPending || v.Attempts != 1 {
+		t.Errorf("version after retry = %+v, want handed_off with removal pending and attempts 1", v)
+	}
+	if got := len(addRequests(fx)); got != 2 {
+		t.Errorf("qbt add requests after retry = %d, want 2", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 0 {
+		t.Errorf("add_pending_count after success = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingOldestAge); got != 0 {
+		t.Errorf("oldest age after success = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
+		t.Errorf("handoffs_total = %v, want 1", got)
+	}
+}
+
+func TestPollRoundTransientBackoffDoublesAndCapsAt30m(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusServiceUnavailable, "service unavailable")
+
+	delays := []time.Duration{
+		time.Minute,
+		2 * time.Minute,
+		4 * time.Minute,
+		8 * time.Minute,
+		16 * time.Minute,
+		30 * time.Minute,
+		30 * time.Minute,
+	}
+	for i, delay := range delays {
+		roundAt := *fx.clock
+		if err := fx.loop.Round(ctx); err != nil {
+			t.Fatalf("Round for attempt %d: %v", i+1, err)
+		}
+		attempts := i + 1
+		v, err := fx.store.VersionByMovieID(ctx, "movieA")
+		if err != nil {
+			t.Fatalf("version after attempt %d: %v", attempts, err)
+		}
+		if v.State != store.StatePending || v.Attempts != attempts || v.LastError == "" {
+			t.Fatalf("version after attempt %d = %+v", attempts, v)
+		}
+		wantNext := roundAt.Add(delay)
+		if v.NextAttemptAt == nil || !v.NextAttemptAt.Equal(wantNext) {
+			t.Fatalf("attempt %d next_attempt_at = %v, want round time %s + %s", attempts, v.NextAttemptAt, roundAt, delay)
+		}
+		if got := len(addRequests(fx)); got != attempts {
+			t.Fatalf("qbt add requests after attempt %d = %d, want %d", attempts, got, attempts)
+		}
+
+		fx.advance(delay - time.Second)
+		if err := fx.loop.Round(ctx); err != nil {
+			t.Fatalf("Round before due for attempt %d: %v", attempts, err)
+		}
+		if got := len(addRequests(fx)); got != attempts {
+			t.Fatalf("retried before due after attempt %d: adds = %d, want %d", attempts, got, attempts)
+		}
+		if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+			t.Fatal(err)
+		} else if got.Attempts != attempts || got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(wantNext) {
+			t.Fatalf("version changed before due for attempt %d: %+v", attempts, got)
+		}
+		fx.advance(time.Second)
+	}
+}
+
+func TestPollRoundMarksVersionFailedOnPermanentQBTReject(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusOK, "Fails.")
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round with permanent qbt reject: %v", err)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if v.State != store.StateFailed || v.LastError == "" || v.NextAttemptAt != nil {
+		t.Fatalf("permanent reject version = %+v, want failed with last_error and no next attempt", v)
+	}
+	if v.Attempts != 0 {
+		t.Errorf("permanent reject attempts = %d, want 0", v.Attempts)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Fatalf("qbt add requests = %d, want 1", got)
+	}
+	errorLogs := 0
+	for _, line := range fx.logLines(t) {
+		if line["level"] != "error" {
+			continue
+		}
+		errorLogs++
+		if line["movie_id"] != "movieA" || line["infohash"] != hashA || line["error"] == "" {
+			t.Errorf("permanent error log missing fields: %v", line)
+		}
+	}
+	if errorLogs != 1 {
+		t.Errorf("error logs = %d, want exactly 1; logs=%v", errorLogs, fx.logLines(t))
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 0 {
+		t.Errorf("add_pending_count = %v, want 0 for failed version", got)
+	}
+
+	// A failed version is never retried automatically.
+	fx.advance(time.Hour)
+	fx.qbt.setAdd(0, "Ok.")
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round after failure: %v", err)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Errorf("qbt add requests after failure = %d, want 1 (no automatic retry)", got)
+	}
+	if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatal(err)
+	} else if got.State != store.StateFailed {
+		t.Errorf("failed version changed to %q", got.State)
+	}
+}
+
+func TestPollRoundMarksVersionFailedWhenMagnetDisappearsUpstream(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusServiceUnavailable, "service unavailable")
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("initial Round: %v", err)
+	}
+	if v, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatalf("pending version: %v", err)
+	} else if v.State != store.StatePending || v.Attempts != 1 {
+		t.Fatalf("first round version = %+v, want pending attempts=1", v)
+	}
+	addsBefore := len(addRequests(fx))
+
+	// The selected infohash is gone from upstream magnets before the retry.
+	fx.javdb.setMagnets("movieA", validMagnet(hashB, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(0, "Ok.")
+	fx.advance(time.Minute)
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("retry Round: %v", err)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version after magnet disappearance: %v", err)
+	}
+	if v.State != store.StateFailed || v.LastError == "" || v.NextAttemptAt != nil {
+		t.Fatalf("version after magnet disappearance = %+v, want failed with last_error", v)
+	}
+	if got := len(addRequests(fx)); got != addsBefore {
+		t.Errorf("qbt add requests after magnet disappearance = %d, want %d (no add attempt)", got, addsBefore)
+	}
+	errorLogs := 0
+	for _, line := range fx.logLines(t) {
+		if line["level"] != "error" {
+			continue
+		}
+		errorLogs++
+		if line["movie_id"] != "movieA" || line["infohash"] != hashA || line["error"] == "" {
+			t.Errorf("magnet disappearance error log missing fields: %v", line)
+		}
+	}
+	if errorLogs != 1 {
+		t.Errorf("error logs = %d, want exactly 1; logs=%v", errorLogs, fx.logLines(t))
+	}
+
+	fx.advance(time.Hour)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round after failure: %v", err)
+	}
+	if got := len(addRequests(fx)); got != addsBefore {
+		t.Errorf("failed version retried: adds = %d, want %d", got, addsBefore)
+	}
+	if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatal(err)
+	} else if got.State != store.StateFailed {
+		t.Errorf("failed version changed to %q", got.State)
+	}
+}
+
+func TestPollRoundTreatsExistingInfohashAsSuccessWithoutExtraWrites(t *testing.T) {
+	checkHandedOff := func(t *testing.T, fx *fixture) {
+		t.Helper()
+		ctx := context.Background()
+		v, err := fx.store.VersionByMovieID(ctx, "movieA")
+		if err != nil {
+			t.Fatalf("version: %v", err)
+		}
+		if v.State != store.StateHandedOff || !v.ListRemovalPending || v.Attempts != 0 {
+			t.Fatalf("existing infohash version = %+v, want handed_off with removal pending and no attempts", v)
+		}
+		sawInfo := false
+		for _, line := range fx.logLines(t) {
+			if line["level"] == "error" {
+				t.Errorf("unexpected error log: %v", line)
+			}
+			if line["level"] == "info" && line["infohash"] == hashA && line["movie_id"] == "movieA" {
+				sawInfo = true
+			}
+		}
+		if !sawInfo {
+			t.Errorf("missing info log for already-present infohash; logs=%v", fx.logLines(t))
+		}
+		for _, req := range fx.qbtRequests() {
+			switch req.path {
+			case "/api/v2/auth/login", "/api/v2/torrents/properties", "/api/v2/torrents/add":
+			default:
+				t.Errorf("unexpected qbt request path %q; only existence check or add may be sent", req.path)
+			}
+		}
+		if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
+			t.Errorf("handoffs_total = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 1 {
+			t.Errorf("list_removals_pending = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 0 {
+			t.Errorf("add_pending_count = %v, want 0", got)
+		}
+	}
+
+	newExistingFixture := func(t *testing.T) *fixture {
+		t.Helper()
+		fx := newFixture(t, 10)
+		fx.javdb.setItems([]map[string]string{
+			{"id": "movieA", "number": "ABC-001"},
+		}, []map[string]string{})
+		fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+		return fx
+	}
+
+	t.Run("properties reports infohash already present", func(t *testing.T) {
+		fx := newExistingFixture(t)
+		fx.qbt.setExisting(hashA, true)
+		if err := fx.loop.Round(context.Background()); err != nil {
+			t.Fatalf("Round: %v", err)
+		}
+		if got := len(addRequests(fx)); got != 0 {
+			t.Errorf("qbt add requests = %d, want 0 when properties already reports the hash", got)
+		}
+		checkHandedOff(t, fx)
+	})
+
+	t.Run("add response reports infohash already present", func(t *testing.T) {
+		fx := newExistingFixture(t)
+		fx.qbt.setAdd(http.StatusOK, "Torrent already exists")
+		if err := fx.loop.Round(context.Background()); err != nil {
+			t.Fatalf("Round: %v", err)
+		}
+		adds := addRequests(fx)
+		if len(adds) != 1 {
+			t.Fatalf("qbt add requests = %d, want 1", len(adds))
+		}
+		for _, forbidden := range []string{"savepath", "tags", "autoTMM", "category_change"} {
+			if adds[0].form.Has(forbidden) {
+				t.Errorf("add request carried %s: %v", forbidden, adds[0].form)
+			}
+		}
+		checkHandedOff(t, fx)
+	})
+}
+
 func removalRequests(fx *fixture) []recorded {
 	var out []recorded
 	for _, req := range fx.javdbRequests() {
@@ -893,11 +1281,13 @@ func TestListRemovalNeverSendsRequestBeforeHandoffState(t *testing.T) {
 	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "moviePending", "PEN-001", nil); err != nil {
 		t.Fatal(err)
 	}
+	nextAttempt := fixedNow.Add(time.Hour)
 	if _, err := fx.store.CreateVersion(ctx, store.Version{
 		Infohash:           hashA,
 		MovieID:            "moviePending",
 		Source:             store.SourceJavDBMagnet,
 		State:              store.StatePending,
+		NextAttemptAt:      &nextAttempt,
 		ListRemovalPending: true,
 	}); err != nil {
 		t.Fatal(err)

@@ -20,9 +20,11 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/config"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
+	"github.com/2017fighting/javdb-watcher/internal/subscribe"
 )
 
 var (
@@ -50,17 +52,20 @@ func run(args []string, lookupEnv func(string) (string, bool)) int {
 
 type app struct {
 	cfg     config.Config
+	dryRun  bool
 	logger  *slog.Logger
 	store   *store.Store
 	javdb   *appapi.Client
 	mteam   poll.MTeam
 	qbt     *qbittorrent.Client
 	metrics *obs.Metrics
+	paused  *pause.Controller
 }
 
 func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	fs := flag.NewFlagSet("javdb-watcher", flag.ContinueOnError)
 	configPath := fs.String("config", "/etc/javdb-watcher/config.yaml", "path to config.yaml")
+	dryRun := fs.Bool("dry-run", false, "read upstream and log decisions without writing")
 	if err := fs.Parse(args); err != nil {
 		return nil, 2
 	}
@@ -93,9 +98,11 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		return nil, 1
 	}
 
-	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format)
+	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format, "dry_run", *dryRun)
 
 	metrics := obs.New()
+	metrics.SetDryRun(*dryRun)
+	paused := pause.New(metrics, logger)
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
 	var mteamClient poll.MTeam
@@ -144,23 +151,26 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 
 	return &app{
 		cfg:     cfg,
+		dryRun:  *dryRun,
 		logger:  logger,
 		store:   st,
 		javdb:   client,
 		mteam:   mteamClient,
 		qbt:     qbtClient,
 		metrics: metrics,
+		paused:  paused,
 	}, 0
 }
 
 type runtimeApp struct {
 	*app
-	pollLoop *poll.Loop
-	server   *http.Server
-	listener net.Listener
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	pollLoop      *poll.Loop
+	subscribeLoop *subscribe.Loop
+	server        *http.Server
+	listener      net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 func newRuntimeApp(a *app) *runtimeApp {
@@ -173,12 +183,27 @@ func newRuntimeApp(a *app) *runtimeApp {
 			ListID:      a.cfg.JavDB.ListID,
 			Category:    a.cfg.QBT.Category,
 			MaxPerRound: a.cfg.Loop.MaxPerRound,
+			DryRun:      a.dryRun,
 			JavDB:       a.javdb,
 			MTeam:       a.mteam,
 			QBT:         a.qbt,
 			Store:       a.store,
 			Metrics:     a.metrics,
 			Logger:      a.logger,
+			Pause:       a.paused,
+		}),
+		subscribeLoop: subscribe.New(subscribe.Options{
+			Subscriptions: a.cfg.Subscriptions,
+			Category:      a.cfg.QBT.Category,
+			MaxPerRound:   a.cfg.Loop.MaxPerRound,
+			DryRun:        a.dryRun,
+			JavDB:         a.javdb,
+			MTeam:         a.mteam,
+			QBT:           a.qbt,
+			Store:         a.store,
+			Metrics:       a.metrics,
+			Logger:        a.logger,
+			Pause:         a.paused,
 		}),
 	}
 }
@@ -204,6 +229,13 @@ func (rt *runtimeApp) start() error {
 			rt.runPollLoop()
 		}()
 	}
+	if rt.cfg.Loop.Subscription > 0 {
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			rt.runSubscriptionLoop()
+		}()
+	}
 	return nil
 }
 
@@ -215,8 +247,26 @@ func (rt *runtimeApp) runPollLoop() {
 		select {
 		case <-rt.ctx.Done():
 			return
+		case <-rt.paused.Done():
+			return
 		case <-ticker.C:
 			rt.pollLoop.Round(rt.ctx)
+		}
+	}
+}
+
+func (rt *runtimeApp) runSubscriptionLoop() {
+	rt.subscribeLoop.Round(rt.ctx)
+	ticker := time.NewTicker(rt.cfg.Loop.Subscription)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-rt.ctx.Done():
+			return
+		case <-rt.paused.Done():
+			return
+		case <-ticker.C:
+			rt.subscribeLoop.Round(rt.ctx)
 		}
 	}
 }
@@ -257,6 +307,7 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 		"metrics_listen", rt.listener.Addr().String(),
 		"poll_interval", a.cfg.Loop.Poll.String(),
 		"subscription_interval", a.cfg.Loop.Subscription.String(),
+		"dry_run", a.dryRun,
 	)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)

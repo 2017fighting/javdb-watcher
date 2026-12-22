@@ -46,6 +46,14 @@ func IsPermanent(err error) bool {
 	return errors.As(err, &qe) && qe.Permanent
 }
 
+// IsLoginFailure reports whether err is a failed qBittorrent login. Login
+// failures are transient round-level failures: the round is skipped and the
+// next round probes again.
+func IsLoginFailure(err error) bool {
+	var qe *Error
+	return errors.As(err, &qe) && qe.Op == "login"
+}
+
 // Client talks to one qBittorrent WebUI instance.
 type Client struct {
 	baseURL  string
@@ -89,10 +97,9 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 	trimmed := strings.TrimSpace(body)
 	if status < 200 || status >= 300 || trimmed != "Ok." {
-		if status >= 500 || status == http.StatusTooManyRequests {
-			return &Error{Op: "login", Status: status, Message: trimmed, Permanent: false}
-		}
-		return &Error{Op: "login", Status: status, Message: trimmed, Permanent: true}
+		// A failed login is a transient dependency failure: the process stays
+		// up and the next round probes again. Startup still exits on it.
+		return &Error{Op: "login", Status: status, Message: trimmed, Permanent: false}
 	}
 	c.mu.Lock()
 	c.cookies = cookies
@@ -200,7 +207,8 @@ func interpretAddResponse(status int, body string) (bool, error) {
 
 func statusError(op string, status int, body string) error {
 	permanent := true
-	if status >= 500 || status == http.StatusTooManyRequests {
+	if status >= 500 || status == http.StatusTooManyRequests ||
+		status == http.StatusUnauthorized || status == http.StatusForbidden {
 		permanent = false
 	}
 	return &Error{Op: op, Status: status, Message: strings.TrimSpace(body), Permanent: permanent}
@@ -217,6 +225,22 @@ func (c *Client) request(ctx context.Context, method, path string, query, form u
 }
 
 func (c *Client) requestRaw(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, withCookies bool) (int, string, []*http.Cookie, error) {
+	status, raw, cookies, err := c.doRequestRaw(ctx, method, path, query, body, contentType, withCookies)
+	if err != nil || !withCookies {
+		return status, raw, cookies, err
+	}
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return status, raw, cookies, nil
+	}
+	// The session cookie expired or qBittorrent restarted. Log in again once;
+	// a failed login is returned as transient so the next round can retry.
+	if loginErr := c.Login(ctx); loginErr != nil {
+		return 0, "", nil, loginErr
+	}
+	return c.doRequestRaw(ctx, method, path, query, body, contentType, true)
+}
+
+func (c *Client) doRequestRaw(ctx context.Context, method, path string, query url.Values, body []byte, contentType string, withCookies bool) (int, string, []*http.Cookie, error) {
 	u := c.baseURL + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
