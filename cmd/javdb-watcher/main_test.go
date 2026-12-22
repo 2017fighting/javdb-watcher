@@ -1,0 +1,723 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+var binaryPath string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "javdb-watcher-test-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(dir)
+	binaryPath = filepath.Join(dir, "javdb-watcher")
+	cmd := exec.Command("go", "build", "-o", binaryPath, ".")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build binary: %v\n%s", err, out)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+const validConfig = `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+`
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func runBinary(t *testing.T, configPath string, env map[string]string) (int, string, []map[string]any) {
+	t.Helper()
+	cmd := exec.Command(binaryPath, "-config", configPath)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("run binary: %v", err)
+		}
+		code = exitErr.ExitCode()
+	}
+	var logs []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err == nil {
+			logs = append(logs, obj)
+		}
+	}
+	return code, string(out), logs
+}
+
+func validEnv() map[string]string {
+	return map[string]string{
+		"JW_JAVDB_TOKEN":  "token-secret-value",
+		"JW_DATABASE_URL": "postgres://user:db-secret-value@db/javdb",
+	}
+}
+
+func TestMissingRequiredEnvRefusesStart(t *testing.T) {
+	cases := []struct {
+		name        string
+		remove      []string
+		wantFields  []string
+		wantInvalid int
+	}{
+		{
+			name:        "missing token",
+			remove:      []string{"JW_JAVDB_TOKEN"},
+			wantFields:  []string{"JW_JAVDB_TOKEN"},
+			wantInvalid: 1,
+		},
+		{
+			name:        "missing database url",
+			remove:      []string{"JW_DATABASE_URL"},
+			wantFields:  []string{"JW_DATABASE_URL"},
+			wantInvalid: 1,
+		},
+		{
+			name:        "missing both",
+			remove:      []string{"JW_JAVDB_TOKEN", "JW_DATABASE_URL"},
+			wantFields:  []string{"JW_JAVDB_TOKEN", "JW_DATABASE_URL"},
+			wantInvalid: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			for _, key := range tc.remove {
+				delete(env, key)
+			}
+			path := writeConfig(t, validConfig)
+			code, raw, logs := runBinary(t, path, env)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+			}
+			for _, field := range tc.wantFields {
+				found := false
+				for _, log := range logs {
+					if log["level"] == "error" && log["field"] == field && log["reason"] != "" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("missing error log with field %q; output:\n%s", field, raw)
+				}
+			}
+			last := logs[len(logs)-1]
+			if got := int(last["invalid"].(float64)); got != tc.wantInvalid {
+				t.Errorf("summary invalid = %d, want %d; output:\n%s", got, tc.wantInvalid, raw)
+			}
+		})
+	}
+}
+
+func hasErrorLog(logs []map[string]any, field, reasonSubstr string) bool {
+	for _, log := range logs {
+		if log["level"] != "error" || log["field"] != field {
+			continue
+		}
+		reason, _ := log["reason"].(string)
+		if reasonSubstr == "" || strings.Contains(reason, reasonSubstr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUnknownYAMLFieldRefusesStart(t *testing.T) {
+	config := `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+  savepath: /media/downloads/completed/av
+`
+	code, raw, logs := runBinary(t, writeConfig(t, config), validEnv())
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+	}
+	if !hasErrorLog(logs, "qbt.savepath", "unknown field: qbt.savepath") {
+		t.Errorf("missing unknown-field error for qbt.savepath; output:\n%s", raw)
+	}
+	if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+		t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+	}
+}
+
+func TestSecretKeyInYAMLRefusesStart(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra string
+		field string
+	}{
+		{
+			name: "token under javdb",
+			extra: `javdb:
+  list_id: k4EVE4
+  token: leaked-secret
+qbt:
+  url: http://qbittorrent.example:8082
+`,
+			field: "javdb.token",
+		},
+		{
+			name: "password under qbt",
+			extra: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+  password: leaked-secret
+`,
+			field: "qbt.password",
+		},
+		{
+			name: "api_key under mteam",
+			extra: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+mteam:
+  api_key: leaked-secret
+`,
+			field: "mteam.api_key",
+		},
+		{
+			name: "database_url at root",
+			extra: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+database_url: leaked-secret
+`,
+			field: "database_url",
+		},
+		{
+			name: "dsn at root",
+			extra: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+dsn: leaked-secret
+`,
+			field: "dsn",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, raw, logs := runBinary(t, writeConfig(t, tc.extra), validEnv())
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+			}
+			if !hasErrorLog(logs, tc.field, "") {
+				t.Errorf("missing secret-key error for %s; output:\n%s", tc.field, raw)
+			}
+			if strings.Contains(raw, "leaked-secret") {
+				t.Errorf("secret value leaked into logs:\n%s", raw)
+			}
+			if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+				t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+			}
+		})
+	}
+}
+
+func yamlWith(base, replacement string) string {
+	return strings.Replace(base, "qbt:\n  url: http://qbittorrent.example:8082\n", replacement, 1)
+}
+
+func TestConfigValidationBoundaries(t *testing.T) {
+	long32 := strings.Repeat("a", 32)
+	long33 := strings.Repeat("a", 33)
+	cases := []struct {
+		name      string
+		config    string
+		valid     bool
+		wantField string
+	}{
+		{
+			name: "valid minimal defaults",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+`,
+			valid: true,
+		},
+		{
+			name: "valid full schema",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: EvkJ
+    note: 佳苗るか
+qbt:
+  url: https://qbittorrent.example:8443
+  username: admin
+  category: jav
+mteam:
+  enabled: true
+loop:
+  poll: 15m
+  subscription: 1h
+  max_per_round: 10
+http:
+  metrics_listen: ":9108"
+log:
+  level: debug
+  format: json
+`,
+			valid: true,
+		},
+		{
+			name: "list_id length 1",
+			config: `javdb:
+  list_id: a
+qbt:
+  url: http://h:8082
+`,
+			valid: true,
+		},
+		{
+			name:   "list_id length 32",
+			config: fmt.Sprintf("javdb:\n  list_id: %s\nqbt:\n  url: http://h:8082\n", long32),
+			valid:  true,
+		},
+		{
+			name:      "list_id length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: %s\nqbt:\n  url: http://h:8082\n", long33),
+			wantField: "javdb.list_id",
+		},
+		{
+			name: "list_id empty",
+			config: `javdb:
+  list_id: ""
+qbt:
+  url: http://h:8082
+`,
+			wantField: "javdb.list_id",
+		},
+		{
+			name: "list_id bad character",
+			config: `javdb:
+  list_id: bad.id
+qbt:
+  url: http://h:8082
+`,
+			wantField: "javdb.list_id",
+		},
+		{
+			name:   "subscription id length 32",
+			config: fmt.Sprintf("javdb:\n  list_id: k4EVE4\nsubscriptions:\n  - id: %s\nqbt:\n  url: http://h:8082\n", long32),
+			valid:  true,
+		},
+		{
+			name: "subscription missing id",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - note: 无名
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name: "subscription id invalid character",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: bad.id
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name:      "subscription id length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nsubscriptions:\n  - id: %s\nqbt:\n  url: http://h:8082\n", long33),
+			wantField: "subscriptions[0].id",
+		},
+		{
+			name: "subscription duplicate id",
+			config: `javdb:
+  list_id: k4EVE4
+subscriptions:
+  - id: EvkJ
+  - id: EvkJ
+qbt:
+  url: http://h:8082
+`,
+			wantField: "subscriptions[1].id",
+		},
+		{
+			name: "qbt url bare host",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h
+`,
+			valid: true,
+		},
+		{
+			name: "qbt url no scheme",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: qbittorrent.example:8082
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url wrong scheme",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: ftp://qbittorrent.example:8082
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with path",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082/api
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with trailing slash",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082/
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url with query",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082?x=1
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "qbt url missing",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  username: admin
+`,
+			wantField: "qbt.url",
+		},
+		{
+			name: "category explicit jav",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: jav
+`,
+			valid: true,
+		},
+		{
+			name:   "category length 32 with allowed characters",
+			config: fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\n  category: %s\n", strings.Repeat("A-z_1 ", 5)+"ab"),
+			valid:  true,
+		},
+		{
+			name: "category empty",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: ""
+`,
+			wantField: "qbt.category",
+		},
+		{
+			name:      "category length 33",
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\n  category: %s\n", long33),
+			wantField: "qbt.category",
+		},
+		{
+			name: "category bad character",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+  category: bad/cat
+`,
+			wantField: "qbt.category",
+		},
+		{
+			name: "log level debug",
+			config: yamlWith(`javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+`, `qbt:
+  url: http://qbittorrent.example:8082
+log:
+  level: debug
+`),
+			valid: true,
+		},
+		{
+			name: "log level error",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: error
+`,
+			valid: true,
+		},
+		{
+			name: "log level invalid",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: trace
+`,
+			wantField: "log.level",
+		},
+		{
+			name: "log level uppercase rejected",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  level: INFO
+`,
+			wantField: "log.level",
+		},
+		{
+			name: "log format text",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  format: text
+`,
+			valid: true,
+		},
+		{
+			name: "log format invalid",
+			config: `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://h:8082
+log:
+  format: xml
+`,
+			wantField: "log.format",
+		},
+	}
+
+	for _, field := range []string{"poll", "subscription"} {
+		for _, tc := range []struct {
+			value string
+			valid bool
+		}{
+			{"0", true},
+			{"0s", true},
+			{"1m", true},
+			{"24h", true},
+			{"59s", false},
+			{"24h1m", false},
+			{"-1m", false},
+			{"15", false},
+		} {
+			cases = append(cases, struct {
+				name      string
+				config    string
+				valid     bool
+				wantField string
+			}{
+				name:      fmt.Sprintf("loop.%s=%s", field, tc.value),
+				config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\nloop:\n  %s: %s\n", field, tc.value),
+				valid:     tc.valid,
+				wantField: map[bool]string{false: "loop." + field}[tc.valid],
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"1", true},
+		{"500", true},
+		{"0", false},
+		{"501", false},
+		{"-1", false},
+		{"abc", false},
+	} {
+		cases = append(cases, struct {
+			name      string
+			config    string
+			valid     bool
+			wantField string
+		}{
+			name:      fmt.Sprintf("loop.max_per_round=%s", tc.value),
+			config:    fmt.Sprintf("javdb:\n  list_id: k4EVE4\nqbt:\n  url: http://h:8082\nloop:\n  max_per_round: %s\n", tc.value),
+			valid:     tc.valid,
+			wantField: map[bool]string{false: "loop.max_per_round"}[tc.valid],
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, raw, logs := runBinary(t, writeConfig(t, tc.config), validEnv())
+			if tc.valid {
+				if code != 0 {
+					t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+				}
+				for _, log := range logs {
+					if log["level"] == "error" {
+						t.Errorf("unexpected error log: %v\noutput:\n%s", log, raw)
+					}
+				}
+				return
+			}
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+			}
+			if !hasErrorLog(logs, tc.wantField, "") {
+				t.Errorf("missing error log with field %q; output:\n%s", tc.wantField, raw)
+			}
+			if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+				t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+			}
+		})
+	}
+}
+
+func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
+	t.Run("default json", func(t *testing.T) {
+		code, raw, logs := runBinary(t, writeConfig(t, validConfig), validEnv())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		found := false
+		for _, log := range logs {
+			if log["msg"] == "configuration loaded" && log["log_format"] == "json" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing JSON configuration loaded log; output:\n%s", raw)
+		}
+	})
+
+	t.Run("text", func(t *testing.T) {
+		config := validConfig + `log:
+  format: text
+`
+		code, raw, _ := runBinary(t, writeConfig(t, config), validEnv())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+			t.Fatalf("text format logged JSON:\n%s", raw)
+		}
+		for _, want := range []string{`msg="configuration loaded"`, "log_format=text", "log_level=info"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("output missing %q:\n%s", want, raw)
+			}
+		}
+	})
+
+	t.Run("text on rejection", func(t *testing.T) {
+		config := `javdb:
+  list_id: k4EVE4
+qbt:
+  url: ftp://qbittorrent.example:8082
+log:
+  format: text
+`
+		code, raw, _ := runBinary(t, writeConfig(t, config), validEnv())
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+		}
+		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
+			t.Fatalf("text format logged JSON:\n%s", raw)
+		}
+		for _, want := range []string{"level=error", "field=qbt.url", "invalid=1"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("output missing %q:\n%s", want, raw)
+			}
+		}
+	})
+}
+
+func TestSecretsNeverAppearInLogs(t *testing.T) {
+	env := map[string]string{
+		"JW_JAVDB_TOKEN":   "token-secret-value",
+		"JW_DATABASE_URL":  "postgres://user:db-secret-value@db/javdb",
+		"JW_QBT_PASSWORD":  "qbt-secret-value",
+		"JW_MTEAM_API_KEY": "mteam-secret-value",
+	}
+	secrets := []string{"token-secret-value", "db-secret-value", "qbt-secret-value", "mteam-secret-value"}
+
+	t.Run("successful startup", func(t *testing.T) {
+		code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
+			}
+		}
+	})
+
+	t.Run("rejected startup", func(t *testing.T) {
+		envMissingToken := map[string]string{
+			"JW_DATABASE_URL":  env["JW_DATABASE_URL"],
+			"JW_QBT_PASSWORD":  env["JW_QBT_PASSWORD"],
+			"JW_MTEAM_API_KEY": env["JW_MTEAM_API_KEY"],
+		}
+		code, raw, _ := runBinary(t, writeConfig(t, validConfig), envMissingToken)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(raw, secret) {
+				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
+			}
+		}
+	})
+}
