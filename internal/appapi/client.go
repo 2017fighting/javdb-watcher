@@ -196,8 +196,6 @@ type Client struct {
 	fallbackDevices *DeviceManager
 	// HTTP 允许注入测试用的 transport。为零值时使用带超时的默认客户端。
 	HTTP *http.Client
-	// sleep 是重试之间的等待，零值时用 time.Sleep。测试用它把退避压成 0。
-	sleep func(time.Duration)
 }
 
 // defaultTransport 是所有 Client 共用的一份 Transport。
@@ -307,10 +305,11 @@ func (c *Client) postFormJSON(ctx context.Context, path string, form url.Values,
 	return decodeInto(path, raw, dest)
 }
 
-// do 是一条逻辑请求的完整出口：组装与签名（每次尝试重新签一次）→ 发送 → 计量。
+// do 是一条逻辑请求的入口：直接转发给 exchange，由后者组装、签名、发送并处置
+// 可恢复失败（重试与设备重新登记都在 exchange 里）。
 //
-// 上游计量挂在这里：一条逻辑请求记一条（重试与重新登记都算同一条），结局按
-// IsPermanent 分流（auth = 凭据失效、protocol = 签名/信封不兼容都算永久；其余等一会儿就好）。
+// 上游计量不在这里：调用方拿到结果后自己记 jw_upstream_requests_total
+// （成功记 ok，失败按 IsPermanent 分 permanent / transient）。
 func (c *Client) do(ctx context.Context, method, path string, params, form url.Values, authenticated bool) (json.RawMessage, error) {
 	return c.exchange(ctx, method, path, params, form, authenticated)
 }
@@ -508,14 +507,10 @@ func (c *Client) wait(attempt int) {
 	for i := 1; i < attempt; i++ {
 		d *= 2
 	}
-	if c.sleep != nil {
-		c.sleep(d)
-		return
-	}
 	time.Sleep(d)
 }
 
-// send 是 do 去掉计量后的那一半。
+// send 发送一次已签名的请求并解析响应信封。
 func (c *Client) send(req *http.Request, path string) (json.RawMessage, error) {
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
