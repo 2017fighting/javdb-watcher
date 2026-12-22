@@ -115,7 +115,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 			},
 		})
 	} else {
-		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false)
+		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false, "dry_run", *dryRun)
 	}
 
 	client := &appapi.Client{
@@ -124,7 +124,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		Identity: appapi.DefaultIdentity(),
 		Devices:  appapi.NewDeviceManager(),
 	}
-	if !checkJavDB(context.Background(), client, cfg.JavDB.ListID, logger) {
+	if !checkJavDB(context.Background(), client, cfg.JavDB.ListID, *dryRun, logger) {
 		logger.Error("startup checks failed", "invalid", 1)
 		return nil, 1
 	}
@@ -147,7 +147,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		st.Close()
 		return nil, 1
 	}
-	logger.Info("qBittorrent login verified")
+	logger.Info("qBittorrent login verified", "field", "qbt", "dry_run", *dryRun)
 
 	return &app{
 		cfg:     cfg,
@@ -368,7 +368,7 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 	return 0
 }
 
-func checkJavDB(ctx context.Context, client *appapi.Client, listID string, logger *slog.Logger) bool {
+func checkJavDB(ctx context.Context, client *appapi.Client, listID string, dryRun bool, logger *slog.Logger) bool {
 	lists, err := client.Lists(ctx)
 	if err != nil {
 		code := appapi.Classify(err)
@@ -381,12 +381,13 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, logge
 			"reason", err.Error(),
 			"error_code", code,
 			"permanent", appapi.IsPermanent(err),
+			"dry_run", dryRun,
 		)
 		return false
 	}
 	for _, list := range lists {
 		if list.ID == listID {
-			logger.Info("JavDB startup check passed", "list_id", listID, "list_count", len(lists))
+			logger.Info("JavDB startup check passed", "list_id", listID, "list_count", len(lists), "dry_run", dryRun)
 			return true
 		}
 	}
@@ -396,6 +397,7 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, logge
 		"reason", reason,
 		"list_id", listID,
 		"list_count", len(lists),
+		"dry_run", dryRun,
 	)
 	return false
 }

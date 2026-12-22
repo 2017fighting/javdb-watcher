@@ -165,7 +165,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
 			if appapi.IsAuthError(err) {
-				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
 			}
 			return
 		}

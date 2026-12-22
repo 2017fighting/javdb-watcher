@@ -323,10 +323,11 @@ http:
 	restartLogs := parseLogLines(buf.String())
 	var sawListCheck, sawQBT bool
 	for _, line := range restartLogs {
-		if line["msg"] == "JavDB startup check passed" {
+		if line["level"] == "info" && line["list_id"] == "k4EVE4" &&
+			line["list_count"] == float64(1) && line["dry_run"] == false {
 			sawListCheck = true
 		}
-		if line["msg"] == "qBittorrent login verified" {
+		if line["level"] == "info" && line["field"] == "qbt" && line["dry_run"] == false {
 			sawQBT = true
 		}
 	}
