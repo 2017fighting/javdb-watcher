@@ -38,8 +38,8 @@ func TestMagnetsDecodesCandidatesAndToleratedFields(t *testing.T) {
 				t.Fatalf("magnets = %d, want 2", len(magnets))
 			}
 			first := magnets[0]
-			if first.Hash != "abcdef0123456789abcdef0123456789abcdef01" {
-				t.Errorf("hash = %q, want lowercase", first.Hash)
+			if first.Hash != "ABCDEF0123456789ABCDEF0123456789ABCDEF01" {
+				t.Errorf("hash = %q, want raw value preserved for the shape filter", first.Hash)
 			}
 			if !first.Cnsub || !first.HD || first.SizeMiB != 6144 {
 				t.Errorf("first = %+v", first)

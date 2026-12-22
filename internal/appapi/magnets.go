@@ -57,7 +57,7 @@ func (c *Client) Magnets(ctx context.Context, movieID string) ([]Magnet, error) 
 
 	magnets := make([]Magnet, 0, len(rows))
 	for _, row := range rows {
-		hash := strings.ToLower(strings.TrimSpace(row.Hash))
+		hash := strings.TrimSpace(row.Hash)
 		if hash == "" {
 			continue
 		}

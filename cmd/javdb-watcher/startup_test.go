@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -179,15 +181,47 @@ func parseLogLines(raw string) []map[string]any {
 	return logs
 }
 
+type recordedLogin struct {
+	mu   sync.Mutex
+	form url.Values
+}
+
+func newFakeQBTLoginOK(t *testing.T) (*recordedLogin, *httptest.Server) {
+	t.Helper()
+	rec := &recordedLogin{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/auth/login" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseForm()
+		rec.mu.Lock()
+		rec.form = r.PostForm
+		rec.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "SID", Value: "startup-session"})
+		_, _ = w.Write([]byte("Ok."))
+	}))
+	t.Cleanup(srv.Close)
+	return rec, srv
+}
+
 func runInProcessWithJavDB(t *testing.T, srv *httptest.Server, config string, env map[string]string) (int, string, []map[string]any) {
 	t.Helper()
-	oldHost, oldOut := javdbHost, logOutput
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	return runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
+}
+
+func runInProcessWithJavDBAndQBT(t *testing.T, srv *httptest.Server, qbtURL, config string, env map[string]string) (int, string, []map[string]any) {
+	t.Helper()
+	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
 	javdbHost = srv.URL
+	qbtURLOverride = qbtURL
 	var buf bytes.Buffer
 	logOutput = &buf
 	t.Cleanup(func() {
 		javdbHost = oldHost
 		logOutput = oldOut
+		qbtURLOverride = oldQBT
 	})
 	code := run([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
 		v, ok := env[key]
@@ -375,5 +409,141 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 	}
 	if got := requests[1].header.Get("accept-language"); got != "zh-CN" {
 		t.Errorf("accept-language = %q, want zh-CN", got)
+	}
+}
+
+func TestStartupQBTLoginFailureExitsOne(t *testing.T) {
+	f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	qbtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/auth/login" {
+			_, _ = w.Write([]byte("Fails."))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(qbtSrv.Close)
+
+	code, raw, logs := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, validConfig, validEnv())
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+	}
+	if !hasErrorLog(logs, "qbt", "") {
+		t.Errorf("missing qbt login error log; output:\n%s", raw)
+	}
+	if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+		t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+	}
+	requireNoViolations(t, f)
+}
+
+func TestStartupQBTLoginUsesConfiguredCredentials(t *testing.T) {
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	rec, qbtSrv := newFakeQBTLoginOK(t)
+
+	config := strings.Replace(validConfig, "qbt:\n  url: http://qbittorrent.example:8082\n",
+		"qbt:\n  url: http://qbittorrent.example:8082\n  username: admin\n", 1)
+	env := validEnv()
+	env["JW_QBT_PASSWORD"] = "qbt-secret-value"
+	code, raw, _ := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+	}
+	rec.mu.Lock()
+	form := rec.form
+	rec.mu.Unlock()
+	if form.Get("username") != "admin" || form.Get("password") != "qbt-secret-value" {
+		t.Fatalf("login form = %v, want configured username and password", form)
+	}
+	if strings.Contains(raw, "qbt-secret-value") {
+		t.Errorf("qbt password leaked into logs:\n%s", raw)
+	}
+}
+
+func TestRuntimeServesMetricsOnConfiguredPort(t *testing.T) {
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	config := fmt.Sprintf(`javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+loop:
+  poll: 0
+  subscription: 0
+http:
+  metrics_listen: %q
+`, addr)
+
+	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
+	javdbHost = srv.URL
+	qbtURLOverride = qbtSrv.URL
+	var buf bytes.Buffer
+	logOutput = &buf
+	t.Cleanup(func() {
+		javdbHost = oldHost
+		logOutput = oldOut
+		qbtURLOverride = oldQBT
+	})
+
+	env := validEnv()
+	a, code := startup([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	})
+	if code != 0 {
+		t.Fatalf("startup code = %d, want 0; output:\n%s", code, buf.String())
+	}
+	rt := newRuntimeApp(a)
+	if err := rt.start(); err != nil {
+		a.store.Close()
+		t.Fatalf("start runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rt.stop(ctx)
+	})
+
+	for _, path := range []string{"/metrics", "/healthz", "/readyz"} {
+		if path == "/metrics" {
+			continue
+		}
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	resp, err := http.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	for _, name := range []string{
+		"jw_mteam_configured", "jw_loop_last_success_timestamp_seconds",
+		"jw_loop_iterations_total", "jw_paused", "jw_dry_run",
+		"jw_upstream_requests_total", "jw_add_pending_count",
+		"jw_add_pending_oldest_age_seconds", "jw_handoffs_total",
+		"jw_skipped_total", "jw_screen_vocabulary_ok",
+		"jw_list_items_waiting_for_magnet", "jw_list_removals_pending",
+	} {
+		if !strings.Contains(string(body), name) {
+			t.Errorf("/metrics missing %q", name)
+		}
 	}
 }
