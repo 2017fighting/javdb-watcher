@@ -355,6 +355,7 @@ func waitForMetricsReady(t *testing.T, p *binaryProcess, addr string) {
 		if err != nil {
 			return false
 		}
+		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
 	})
