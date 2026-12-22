@@ -144,36 +144,17 @@ func New(opts Options) *Loop {
 	return l
 }
 
-func (l *Loop) itemLevel() slog.Level {
-	if l.dryRun {
-		return slog.LevelInfo
-	}
-	return slog.LevelDebug
-}
-
 // Round runs one subscription round: sync yaml subscriptions into the
 // database, then read the latest works for every enabled subscription. A
 // terminal JavDB failure pauses both loops; transient failures fail only this
 // round.
-func (l *Loop) Round(ctx context.Context) (err error) {
-	if l.pause.Paused() {
-		return nil
-	}
-	defer func() {
-		if l.pause.Paused() && err == nil {
-			return
-		}
-		if err != nil {
-			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
-			if appapi.IsAuthError(err) {
-				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
-			}
-			return
-		}
-		l.metrics.LoopIterations.WithLabelValues(loopName, "ok").Inc()
-		l.metrics.RecordLoopSuccess(loopName, l.nowFn())
-	}()
-	return l.round(ctx)
+func (l *Loop) Round(ctx context.Context) error {
+	return loopops.Round(ctx, loopops.RoundOptions{
+		Loop:    loopName,
+		Metrics: l.metrics,
+		Pause:   l.pause,
+		Now:     l.nowFn,
+	}, l.round)
 }
 
 func (l *Loop) round(ctx context.Context) error {
@@ -265,7 +246,7 @@ func (l *Loop) round(ctx context.Context) error {
 		}
 		sub, work := item.sub, item.work
 		if workBeforeFloor(work.ReleaseDate, sub.FloorDate) {
-			l.logger.Log(ctx, l.itemLevel(), "subscription work before floor",
+			l.logger.Log(ctx, loopops.ItemLogLevel(l.dryRun), "subscription work before floor",
 				"loop", loopName,
 				"movie_id", work.MovieID,
 				"number", work.Number,
@@ -285,7 +266,7 @@ func (l *Loop) round(ctx context.Context) error {
 			return err
 		}
 		if recorded {
-			l.logger.Log(ctx, l.itemLevel(), "subscription work already recorded",
+			l.logger.Log(ctx, loopops.ItemLogLevel(l.dryRun), "subscription work already recorded",
 				"loop", loopName,
 				"movie_id", work.MovieID,
 				"number", work.Number,

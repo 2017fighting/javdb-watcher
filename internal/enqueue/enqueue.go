@@ -133,20 +133,13 @@ func New(opts Options) *Enqueuer {
 	return e
 }
 
-func (e *Enqueuer) itemLevel() slog.Level {
-	if e.dryRun {
-		return slog.LevelInfo
-	}
-	return slog.LevelDebug
-}
-
 // Enqueue runs the shared path for one todo.
 func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	if e.pause.Paused() {
 		return OutcomeSkipped, nil
 	}
 	if _, err := e.store.VersionByMovieID(ctx, todo.MovieID); err == nil {
-		e.logger.Log(ctx, e.itemLevel(), e.loop+" item already has a version",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" item already has a version",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
@@ -179,7 +172,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 
 	selected, ok := selectMagnet(magnets)
 	if !ok {
-		e.logger.Log(ctx, e.itemLevel(), e.loop+" item waiting for magnet",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" item waiting for magnet",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
@@ -194,7 +187,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	if e.mteam != nil && !e.pause.Paused() {
 		torrent, err := e.mteam.Resolve(ctx, todo.Number)
 		if err != nil {
-			e.logger.Log(ctx, e.itemLevel(), e.loop+" M-Team unavailable; falling back to JavDB magnet",
+			e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" M-Team unavailable; falling back to JavDB magnet",
 				"loop", e.loop,
 				"movie_id", todo.MovieID,
 				"number", todo.Number,
@@ -210,7 +203,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	}
 
 	if _, err := e.store.GetVersion(ctx, infohash); err == nil {
-		e.logger.Log(ctx, e.itemLevel(), e.loop+" infohash already recorded",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" infohash already recorded",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
