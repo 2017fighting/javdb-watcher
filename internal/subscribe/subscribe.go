@@ -69,6 +69,7 @@ type Options struct {
 	Subscriptions []config.Subscription
 	Category      string
 	MaxPerRound   int
+	DryRun        bool
 	JavDB         JavDB
 	MTeam         MTeam
 	QBT           QBT
@@ -84,6 +85,7 @@ type Loop struct {
 	subscriptions []config.Subscription
 	category      string
 	maxPerRound   int
+	dryRun        bool
 	javdb         JavDB
 	mteam         MTeam
 	qbt           QBT
@@ -102,6 +104,7 @@ func New(opts Options) *Loop {
 		subscriptions: append([]config.Subscription(nil), opts.Subscriptions...),
 		category:      opts.Category,
 		maxPerRound:   opts.MaxPerRound,
+		dryRun:        opts.DryRun,
 		javdb:         opts.JavDB,
 		mteam:         opts.MTeam,
 		qbt:           opts.QBT,
@@ -127,6 +130,7 @@ func New(opts Options) *Loop {
 		Loop:               loopName,
 		ListRemovalPending: false,
 		Category:           l.category,
+		DryRun:             l.dryRun,
 		JavDB:              l.javdb,
 		MTeam:              l.mteam,
 		QBT:                l.qbt,
@@ -137,6 +141,13 @@ func New(opts Options) *Loop {
 		Pause:              l.pause,
 	})
 	return l
+}
+
+func (l *Loop) itemLevel() slog.Level {
+	if l.dryRun {
+		return slog.LevelInfo
+	}
+	return slog.LevelDebug
 }
 
 // Round runs one subscription round: sync yaml subscriptions into the
@@ -168,13 +179,22 @@ func (l *Loop) round(ctx context.Context) error {
 	if l.pause.Paused() {
 		return nil
 	}
-	if err := l.syncSubscriptions(ctx); err != nil {
-		return err
-	}
-	subs, err := l.store.ListSubscriptions(ctx)
-	if err != nil {
-		l.logger.Error("subscription list failed", "loop", loopName, "error", err.Error())
-		return fmt.Errorf("subscription list: %w", err)
+	var subs []store.Subscription
+	var err error
+	if l.dryRun {
+		subs, err = l.resolveSubscriptionsDryRun(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err := l.syncSubscriptions(ctx); err != nil {
+			return err
+		}
+		subs, err = l.store.ListSubscriptions(ctx)
+		if err != nil {
+			l.logger.Error("subscription list failed", "loop", loopName, "error", err.Error())
+			return fmt.Errorf("subscription list: %w", err)
+		}
 	}
 
 	type fetchedWork struct {
@@ -244,12 +264,13 @@ func (l *Loop) round(ctx context.Context) error {
 		}
 		sub, work := item.sub, item.work
 		if workBeforeFloor(work.ReleaseDate, sub.FloorDate) {
-			l.logger.Debug("subscription work before floor",
+			l.logger.Log(ctx, l.itemLevel(), "subscription work before floor",
 				"loop", loopName,
 				"movie_id", work.MovieID,
 				"number", work.Number,
 				"release_date", dateKey(work.ReleaseDate),
 				"floor_date", dateKey(sub.FloorDate),
+				"dry_run", l.dryRun,
 			)
 			continue
 		}
@@ -263,10 +284,11 @@ func (l *Loop) round(ctx context.Context) error {
 			return err
 		}
 		if recorded {
-			l.logger.Debug("subscription work already recorded",
+			l.logger.Log(ctx, l.itemLevel(), "subscription work already recorded",
 				"loop", loopName,
 				"movie_id", work.MovieID,
 				"number", work.Number,
+				"dry_run", l.dryRun,
 			)
 			continue
 		}
@@ -303,6 +325,19 @@ func (l *Loop) round(ctx context.Context) error {
 				number := detail.Number
 				if number == "" {
 					number = work.Number
+				}
+				if l.dryRun {
+					skipped++
+					l.logger.Info("subscription dry-run would skip work",
+						"loop", loopName,
+						"subscription_id", sub.ID,
+						"movie_id", work.MovieID,
+						"number", number,
+						"title", detail.Title,
+						"reason", reason,
+						"dry_run", true,
+					)
+					continue
 				}
 				releaseDate := detailReleaseDate(detail.ReleaseDate, work.ReleaseDate)
 				inserted, err := l.store.InsertSkip(ctx, sub.ID, work.MovieID, number, detail.Title, releaseDate, reason)
@@ -359,6 +394,7 @@ func (l *Loop) round(ctx context.Context) error {
 		"handed_off", handedOff,
 		"waiting_for_magnet", waitingForMagnet,
 		"skipped", skipped,
+		"dry_run", l.dryRun,
 	)
 	return nil
 }
@@ -409,6 +445,35 @@ func workBeforeFloor(releaseDate, floorDate time.Time) bool {
 
 func dateKey(t time.Time) string {
 	return t.Format("2006-01-02")
+}
+
+func (l *Loop) resolveSubscriptionsDryRun(ctx context.Context) ([]store.Subscription, error) {
+	existing, err := l.store.ListSubscriptions(ctx)
+	if err != nil {
+		l.logger.Error("subscription list failed", "loop", loopName, "error", err.Error())
+		return nil, fmt.Errorf("subscription list: %w", err)
+	}
+	byActor := make(map[string]store.Subscription, len(existing))
+	for _, sub := range existing {
+		byActor[sub.ActressActorID] = sub
+	}
+	today := shanghaiDate(l.nowFn())
+	resolved := make([]store.Subscription, 0, len(l.subscriptions))
+	for _, cfgSub := range l.subscriptions {
+		if sub, ok := byActor[cfgSub.ID]; ok {
+			sub.Enabled = true
+			sub.Note = cfgSub.Note
+			resolved = append(resolved, sub)
+			continue
+		}
+		resolved = append(resolved, store.Subscription{
+			ActressActorID: cfgSub.ID,
+			Note:           cfgSub.Note,
+			FloorDate:      today,
+			Enabled:        true,
+		})
+	}
+	return resolved, nil
 }
 
 func (l *Loop) syncSubscriptions(ctx context.Context) error {
