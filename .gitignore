@@ -1,0 +1,19 @@
+# 本地凭据（JavDB App token 是他人账号的单会话凭据，绝不入库）
+*.token
+JAVDB.token
+
+# 构建产物
+/bin/
+/dist/
+*.test
+
+# 本地配置（config.example.yaml 才是入库的那份）
+config.yaml
+config.local.yaml
+
+# 探针证据：落盘目录各自 gitignore，只提交结论文档
+/out/
+/probe-out/
+
+# pi 会话产物
+.pi/
