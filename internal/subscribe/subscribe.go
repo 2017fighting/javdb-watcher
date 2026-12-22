@@ -53,6 +53,9 @@ type Store interface {
 	CreateTaskIfAbsent(ctx context.Context, movieID, number string, subscriptionID *int64) (store.Task, bool, error)
 	CreateVersion(ctx context.Context, v store.Version) (store.Version, error)
 	UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (store.Version, error)
+	RecordVersionTransientError(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
+	UpdateVersionFailed(ctx context.Context, infohash, lastError string) (store.Version, error)
+	ListDuePendingVersions(ctx context.Context, now time.Time) ([]store.Version, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
 	CountListRemovalsPending(ctx context.Context) (int, error)
 }
@@ -119,6 +122,7 @@ func New(opts Options) *Loop {
 		Store:              l.store,
 		Metrics:            l.metrics,
 		Logger:             l.logger,
+		Now:                l.nowFn,
 	})
 	return l
 }
@@ -178,6 +182,15 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 
 	handedOff := 0
 	waitingForMagnet := 0
+	remaining := 0
+	if l.maxPerRound > 0 {
+		remaining = l.maxPerRound
+	}
+	retried, err := l.enqueuer.RetryDue(ctx, remaining)
+	if err != nil {
+		return err
+	}
+	handedOff = retried
 	processed := map[string]bool{}
 	for _, item := range fetched {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {

@@ -28,18 +28,30 @@ func (s *Store) CreateVersion(ctx context.Context, v Version) (Version, error) {
 	if v.State == "" {
 		v.State = StatePending
 	}
+	if !v.CreatedAt.IsZero() && v.UpdatedAt.IsZero() {
+		v.UpdatedAt = v.CreatedAt
+	}
+	createdAt := nullableTime(v.CreatedAt)
+	updatedAt := nullableTime(v.UpdatedAt)
 	got, err := scanVersion(s.pool.QueryRow(ctx, `
 		INSERT INTO version (infohash, movie_id, source, state, attempts, last_error,
-			next_attempt_at, list_removal_pending, payload)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			next_attempt_at, list_removal_pending, payload, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), COALESCE($11, now()))
 		RETURNING `+versionColumns,
 		v.Infohash, v.MovieID, v.Source, v.State, v.Attempts, v.LastError,
-		v.NextAttemptAt, v.ListRemovalPending, v.Payload,
+		v.NextAttemptAt, v.ListRemovalPending, v.Payload, createdAt, updatedAt,
 	))
 	if err != nil {
 		return Version{}, fmt.Errorf("insert version: %w", err)
 	}
 	return got, nil
+}
+
+func nullableTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }
 
 func (s *Store) GetVersion(ctx context.Context, infohash string) (Version, error) {

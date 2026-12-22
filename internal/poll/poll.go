@@ -14,9 +14,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
 
-const (
-	loopName = "poll"
-)
+const loopName = "poll"
 
 // JavDB is the upstream surface a poll round needs.
 type JavDB interface {
@@ -38,6 +36,10 @@ type Store interface {
 	CreateTaskIfAbsent(ctx context.Context, movieID, number string, subscriptionID *int64) (store.Task, bool, error)
 	CreateVersion(ctx context.Context, v store.Version) (store.Version, error)
 	UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (store.Version, error)
+	RecordVersionTransientError(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (store.Version, error)
+	UpdateVersionFailed(ctx context.Context, infohash, lastError string) (store.Version, error)
+	ListDuePendingVersions(ctx context.Context, now time.Time) ([]store.Version, error)
+	GetTask(ctx context.Context, movieID string) (store.Task, error)
 	PendingVersionStats(ctx context.Context) (count int, oldestCreatedAt *time.Time, err error)
 	CountListRemovalsPending(ctx context.Context) (int, error)
 	ListDueListRemovals(ctx context.Context, now time.Time) ([]store.Version, error)
@@ -107,14 +109,14 @@ func New(opts Options) *Loop {
 		Store:              l.store,
 		Metrics:            l.metrics,
 		Logger:             l.logger,
+		Now:                l.nowFn,
 	})
 	return l
 }
 
-// Round runs one poll round: first process due list removals left by earlier
-// handoffs, then read every list page until empty, resolve each item without a
-// version record, persist pending before adding, mark handed off on success,
-// then emit one info summary.
+// Round runs one poll round: read every list page until empty, resolve each
+// item without a version record, persist pending before adding, mark handed
+// off on success, then emit one info summary.
 func (l *Loop) Round(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
@@ -141,6 +143,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	seen := len(items)
 	handedOff := 0
 	waitingForMagnet := 0
+	if err := l.retryDueVersions(ctx, &handedOff); err != nil {
+		return err
+	}
 	for _, item := range items {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
@@ -168,6 +173,22 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		"handed_off", handedOff,
 		"waiting_for_magnet", waitingForMagnet,
 	)
+	return nil
+}
+
+func (l *Loop) retryDueVersions(ctx context.Context, handedOff *int) error {
+	if l.maxPerRound > 0 && *handedOff >= l.maxPerRound {
+		return nil
+	}
+	remaining := 0
+	if l.maxPerRound > 0 {
+		remaining = l.maxPerRound - *handedOff
+	}
+	n, err := l.enqueuer.RetryDue(ctx, remaining)
+	if err != nil {
+		return err
+	}
+	*handedOff += n
 	return nil
 }
 
