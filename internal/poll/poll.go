@@ -1,4 +1,4 @@
-// Package poll runs one complete round of the JavDB want-list loop.
+// Package poll runs one complete round of the JavDB WantWatch loop.
 package poll
 
 import (
@@ -132,25 +132,13 @@ func New(opts Options) *Loop {
 // item without a version record, persist pending before adding, mark handed
 // off on success, then emit one info summary. A terminal JavDB failure pauses
 // both loops; transient failures fail only this round.
-func (l *Loop) Round(ctx context.Context) (err error) {
-	if l.pause.Paused() {
-		return nil
-	}
-	defer func() {
-		if l.pause.Paused() && err == nil {
-			return
-		}
-		if err != nil {
-			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
-			if appapi.IsAuthError(err) {
-				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
-			}
-			return
-		}
-		l.metrics.LoopIterations.WithLabelValues(loopName, "ok").Inc()
-		l.metrics.RecordLoopSuccess(loopName, l.nowFn())
-	}()
-	return l.round(ctx)
+func (l *Loop) Round(ctx context.Context) error {
+	return loopops.Round(ctx, loopops.RoundOptions{
+		Loop:    loopName,
+		Metrics: l.metrics,
+		Pause:   l.pause,
+		Now:     l.nowFn,
+	}, l.round)
 }
 
 func (l *Loop) round(ctx context.Context) error {

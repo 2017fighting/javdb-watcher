@@ -15,7 +15,7 @@ import (
 const (
 	// ReasonTokenInvalid is the JavDB token/credential failure reason.
 	ReasonTokenInvalid = "token_invalid"
-	// ReasonListGone is the want-list disappearing upstream reason.
+	// ReasonListGone is the WantWatch list disappearing upstream reason.
 	ReasonListGone = "list_gone"
 )
 

@@ -114,7 +114,7 @@ func (s *Store) queryVersions(ctx context.Context, query string, args ...any) ([
 }
 
 // UpdateVersionHandedOff marks a version handed off. listRemovalPending is
-// true only for want-list handoffs; subscription handoffs pass false so they
+// true only for WantWatch handoffs; subscription handoffs pass false so they
 // never produce a list removal.
 func (s *Store) UpdateVersionHandedOff(ctx context.Context, infohash string, listRemovalPending bool) (Version, error) {
 	v, err := scanVersion(s.pool.QueryRow(ctx, `

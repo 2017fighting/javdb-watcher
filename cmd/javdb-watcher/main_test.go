@@ -212,8 +212,11 @@ func waitForStarted(t *testing.T, p *binaryProcess) string {
 			t.Fatalf("binary exited before startup completed (code %d):\n%s", code, raw)
 		}
 		for _, log := range parseLogLines(p.out.String()) {
-			if log["msg"] == "javdb-watcher started" {
-				addr, _ = log["metrics_listen"].(string)
+			if log["level"] != "info" {
+				continue
+			}
+			if v, ok := log["metrics_listen"].(string); ok && v != "" {
+				addr = v
 				return true
 			}
 		}
@@ -981,7 +984,7 @@ func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 		if strings.HasPrefix(strings.TrimSpace(raw), "{") {
 			t.Fatalf("text format logged JSON:\n%s", raw)
 		}
-		for _, want := range []string{`msg="configuration loaded"`, "log_format=text", "log_level=info"} {
+		for _, want := range []string{"level=info", "log_format=text", "log_level=info", "dry_run=false"} {
 			if !strings.Contains(raw, want) {
 				t.Errorf("output missing %q:\n%s", want, raw)
 			}
