@@ -41,8 +41,8 @@ qbt:
 	if cfg.QBT.URL != "http://qbittorrent.example:8082" || cfg.QBT.Category != "jav" || cfg.QBT.Username != "" {
 		t.Errorf("qbt defaults/values wrong: %+v", cfg.QBT)
 	}
-	if cfg.MTeam.Enabled {
-		t.Errorf("mteam enabled = true by default")
+	if !cfg.MTeam.Enabled {
+		t.Errorf("mteam enabled = false by default, want true")
 	}
 	if cfg.Loop.Poll != 15*time.Minute || cfg.Loop.Subscription != 15*time.Minute || cfg.Loop.MaxPerRound != 10 {
 		t.Errorf("loop defaults wrong: %+v", cfg.Loop)
@@ -55,6 +55,25 @@ qbt:
 	}
 	if cfg.JavDBToken != "tok" || cfg.DatabaseURL != "postgres://db/javdb" {
 		t.Errorf("env values not loaded")
+	}
+}
+
+func TestLoadMTeamExplicitlyDisabled(t *testing.T) {
+	cfg, errs := Load(writeTempConfig(t, `javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+mteam:
+  enabled: false
+`), envLookup(map[string]string{
+		"JW_JAVDB_TOKEN":  "tok",
+		"JW_DATABASE_URL": "postgres://db/javdb",
+	}))
+	if len(errs) != 0 {
+		t.Fatalf("unexpected validation errors: %+v", errs)
+	}
+	if cfg.MTeam.Enabled {
+		t.Errorf("mteam enabled = true, want false when explicitly disabled")
 	}
 }
 
