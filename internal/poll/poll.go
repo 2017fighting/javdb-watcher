@@ -3,6 +3,7 @@ package poll
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -118,6 +119,21 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	handedOff := 0
 	waitingForMagnet := 0
 	for _, item := range items {
+		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
+			break
+		}
+		if _, err := l.store.VersionByMovieID(ctx, item.MovieID); err == nil {
+			l.logger.Debug("poll item already has a version",
+				"loop", loopName,
+				"movie_id", item.MovieID,
+				"number", item.Number,
+			)
+			continue
+		} else if !errors.Is(err, store.ErrNotFound) {
+			l.logger.Error("poll read version failed", "loop", loopName, "movie_id", item.MovieID, "error", err.Error())
+			return fmt.Errorf("poll read version for %s: %w", item.MovieID, err)
+		}
+
 		magnets, err := l.javdb.Magnets(ctx, item.MovieID)
 		if err != nil {
 			l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
@@ -141,6 +157,24 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 				"number", item.Number,
 			)
 			continue
+		}
+
+		if _, err := l.store.GetVersion(ctx, selected.Hash); err == nil {
+			l.logger.Debug("poll infohash already recorded",
+				"loop", loopName,
+				"movie_id", item.MovieID,
+				"number", item.Number,
+				"infohash", selected.Hash,
+			)
+			continue
+		} else if !errors.Is(err, store.ErrNotFound) {
+			l.logger.Error("poll read version by infohash failed",
+				"loop", loopName,
+				"movie_id", item.MovieID,
+				"infohash", selected.Hash,
+				"error", err.Error(),
+			)
+			return fmt.Errorf("poll read version %s: %w", selected.Hash, err)
 		}
 
 		if _, _, err := l.store.CreateTaskIfAbsent(ctx, item.MovieID, item.Number, nil); err != nil {

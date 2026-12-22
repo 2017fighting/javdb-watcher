@@ -447,3 +447,269 @@ func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 		}
 	}
 }
+
+func seedVersion(t *testing.T, st *store.Store, movieID, number, hash, state string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, err := st.CreateTaskIfAbsent(ctx, movieID, number, nil); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	if _, err := st.CreateVersion(ctx, store.Version{
+		Infohash: hash,
+		MovieID:  movieID,
+		Source:   store.SourceJavDBMagnet,
+		State:    state,
+	}); err != nil {
+		t.Fatalf("seed version: %v", err)
+	}
+}
+
+func countRows(t *testing.T, st *store.Store) (tasks []store.Task, versions int) {
+	t.Helper()
+	tasks, err := st.ListTasks(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list tasks: %v", err)
+	}
+	for _, task := range tasks {
+		if _, err := st.VersionByMovieID(context.Background(), task.MovieID); err == nil {
+			versions++
+		} else if err != store.ErrNotFound {
+			t.Fatalf("version by movie %s: %v", task.MovieID, err)
+		}
+	}
+	return tasks, versions
+}
+
+func magnetsCalls(fx *fixture) map[string]int {
+	out := map[string]int{}
+	for _, req := range fx.javdbRequests() {
+		if strings.HasPrefix(req.path, "/api/v1/movies/") && strings.HasSuffix(req.path, "/magnets") {
+			movieID := strings.TrimSuffix(strings.TrimPrefix(req.path, "/api/v1/movies/"), "/magnets")
+			out[movieID]++
+		}
+	}
+	return out
+}
+
+func addRequests(fx *fixture) []recorded {
+	var out []recorded
+	for _, req := range fx.qbtRequests() {
+		if req.path == "/api/v2/torrents/add" {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
+func TestPollRoundSkipsItemsWithAVersionAndBudgetsOnlyHandoffs(t *testing.T) {
+	fx := newFixture(t, 2)
+	ctx := context.Background()
+
+	seedVersion(t, fx.store, "existing", "EX-001", hashA, store.StateFailed)
+
+	fx.javdb.setItems([]map[string]string{
+		{"id": "existing", "number": "EX-001"},
+		{"id": "noMagnet1", "number": "NM-001"},
+		{"id": "handoffA", "number": "HA-001"},
+		{"id": "noMagnet2", "number": "NM-002"},
+		{"id": "handoffB", "number": "HB-001"},
+		{"id": "handoffC", "number": "HC-001"},
+	}, []map[string]string{})
+	hashOne := strings.Repeat("1", 40)
+	hashTwo := strings.Repeat("2", 40)
+	fx.javdb.setMagnets("existing", validMagnet(hashB, true, true, 9000, "2026-12-22"))
+	fx.javdb.setMagnets("handoffA", validMagnet(hashOne, true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("handoffB", validMagnet(hashTwo, true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("handoffC", validMagnet(strings.Repeat("c", 40), true, true, 100, "2026-12-22"))
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+
+	// Existing version item was skipped without even asking for magnets.
+	if got := magnetsCalls(fx)["existing"]; got != 0 {
+		t.Errorf("existing item magnet calls = %d, want 0", got)
+	}
+	if got, err := fx.store.VersionByMovieID(ctx, "existing"); err != nil {
+		t.Fatal(err)
+	} else if got.Infohash != hashA || got.State != store.StateFailed {
+		t.Errorf("existing version changed: %+v", got)
+	}
+
+	// Two handed off; the third magnet item waits for its turn.
+	if got := len(addRequests(fx)); got != 2 {
+		t.Errorf("qbt add requests = %d, want 2", got)
+	}
+	for _, movieID := range []string{"handoffA", "handoffB"} {
+		v, err := fx.store.VersionByMovieID(ctx, movieID)
+		if err != nil {
+			t.Fatalf("%s version: %v", movieID, err)
+		}
+		if v.State != store.StateHandedOff || !v.ListRemovalPending {
+			t.Errorf("%s version = %+v, want handed_off with removal pending", movieID, v)
+		}
+	}
+	if _, err := fx.store.VersionByMovieID(ctx, "handoffC"); err != store.ErrNotFound {
+		t.Errorf("handoffC version err = %v, want ErrNotFound (budget reached)", err)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 2 {
+		t.Errorf("waiting_for_magnet = %v, want 2 (no-magnet items only)", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 2 {
+		t.Errorf("handoffs_total = %v, want 2", got)
+	}
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "info" {
+			if line["seen"] != float64(6) || line["handed_off"] != float64(2) || line["waiting_for_magnet"] != float64(2) {
+				t.Errorf("summary fields wrong: %v", line)
+			}
+		}
+	}
+
+	// Round 2: handoffA now advertises a second infohash; the existing
+	// version record still prevents a second version or add.
+	fx.javdb.setMagnets("handoffA", validMagnet(strings.Repeat("d", 40), true, true, 100, "2026-12-22"))
+	beforeAdds := len(addRequests(fx))
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round 2: %v", err)
+	}
+	if got := len(addRequests(fx)) - beforeAdds; got != 0 {
+		// handoffC is now eligible in round 2; only count adds for handoffA.
+		for _, req := range addRequests(fx)[beforeAdds:] {
+			if strings.Contains(req.form.Get("urls"), strings.Repeat("d", 40)) {
+				t.Errorf("second infohash for an existing movie was added: %v", req.form)
+			}
+		}
+	}
+	v, err := fx.store.VersionByMovieID(ctx, "handoffA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Infohash != hashOne {
+		t.Errorf("handoffA infohash changed to %s", v.Infohash)
+	}
+}
+
+func TestPollRoundAllNoMagnetChecksAllItemsEveryRound(t *testing.T) {
+	fx := newFixture(t, 10)
+	items := make([]map[string]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		items = append(items, map[string]string{
+			"id":     fmt.Sprintf("m%02d", i),
+			"number": fmt.Sprintf("NUM-%02d", i),
+		})
+	}
+	fx.javdb.setItems(items, []map[string]string{})
+
+	for round := 1; round <= 2; round++ {
+		if err := fx.loop.Round(context.Background()); err != nil {
+			t.Fatalf("Round %d: %v", round, err)
+		}
+		if got := len(magnetsCalls(fx)); got != 50 {
+			// map counts unique movies; count requests instead
+			requests := 0
+			for _, req := range fx.javdbRequests() {
+				if strings.HasSuffix(req.path, "/magnets") {
+					requests++
+				}
+			}
+			if requests != round*50 {
+				t.Fatalf("round %d magnet requests = %d, want %d", round, requests, round*50)
+			}
+		}
+		if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 50 {
+			t.Errorf("round %d waiting_for_magnet = %v, want 50", round, got)
+		}
+		if got := len(addRequests(fx)); got != 0 {
+			t.Errorf("round %d qbt adds = %d, want 0", round, got)
+		}
+		tasks, _ := countRows(t, fx.store)
+		if len(tasks) != 0 {
+			t.Errorf("round %d rows written: %+v", round, tasks)
+		}
+	}
+}
+
+func TestPollRoundBudgetCapsHandoffsAtMaxPerRound(t *testing.T) {
+	fx := newFixture(t, 10)
+	items := make([]map[string]string, 0, 50)
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("m%02d", i)
+		items = append(items, map[string]string{"id": id, "number": fmt.Sprintf("NUM-%02d", i)})
+		fx.javdb.setMagnets(id, validMagnet(fmt.Sprintf("%040x", i+1), true, true, 100, "2026-12-22"))
+	}
+	fx.javdb.setItems(items, []map[string]string{})
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if got := len(addRequests(fx)); got != 10 {
+		t.Fatalf("qbt add requests = %d, want 10", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 10 {
+		t.Errorf("handoffs_total = %v, want 10", got)
+	}
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("m%02d", i)
+		_, err := fx.store.VersionByMovieID(context.Background(), id)
+		if i < 10 {
+			if err != nil {
+				t.Errorf("%s should be handed off: %v", id, err)
+			}
+		} else if err != store.ErrNotFound {
+			t.Errorf("%s should be untouched: err=%v", id, err)
+		}
+	}
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "info" && line["seen"] != float64(50) {
+			t.Errorf("summary seen = %v, want 50", line["seen"])
+		}
+	}
+}
+
+func TestPollRoundInvalidCandidatesCreateNoRows(t *testing.T) {
+	fx := newFixture(t, 10)
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieBad", "number": "BAD-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieBad",
+		map[string]any{"hash": "ed2k://|file|KV-328.mp4|123456|ABCDEF|/", "cnsub": true, "hd": true, "size": 100},
+		validMagnet(strings.Repeat("F", 40), true, true, 100, "2026-12-22"),
+		validMagnet(strings.Repeat("a", 39), true, true, 100, "2026-12-22"),
+	)
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if tasks, versions := countRows(t, fx.store); len(tasks) != 0 || versions != 0 {
+		t.Errorf("invalid candidates created rows: tasks=%v versions=%d", tasks, versions)
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 1 {
+		t.Errorf("waiting_for_magnet = %v, want 1", got)
+	}
+	if got := len(addRequests(fx)); got != 0 {
+		t.Errorf("qbt adds = %d, want 0", got)
+	}
+}
+
+func TestPollRoundDuplicateInfohashAcrossMoviesHandsOffOnce(t *testing.T) {
+	fx := newFixture(t, 10)
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieOne", "number": "ONE-001"},
+		{"id": "movieTwo", "number": "TWO-002"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieOne", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("movieTwo", validMagnet(hashA, true, true, 100, "2026-12-22"))
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Fatalf("qbt adds = %d, want 1", got)
+	}
+	if _, err := fx.store.VersionByMovieID(context.Background(), "movieTwo"); err != store.ErrNotFound {
+		t.Errorf("movieTwo version err = %v, want ErrNotFound", err)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
+		t.Errorf("handoffs_total = %v, want 1", got)
+	}
+}
