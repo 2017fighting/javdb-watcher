@@ -364,22 +364,13 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 func checkJavDB(ctx context.Context, client *appapi.Client, listID string, dryRun bool, logger *slog.Logger) bool {
 	lists, err := client.Lists(ctx)
 	if err != nil {
-		code := appapi.Classify(err)
-		field := "javdb"
-		if code == appapi.CodeAuth {
-			field = "JW_JAVDB_TOKEN"
-		}
-		logger.Error("JavDB startup check failed",
-			"field", field,
-			"reason", err.Error(),
-			"error_code", code,
-			"permanent", appapi.IsPermanent(err),
-			"dry_run", dryRun,
-		)
-		return false
+		return logJavDBStartupFailure(err, dryRun, logger)
 	}
 	for _, list := range lists {
 		if list.ID == listID {
+			if _, err := client.TagVocabulary(ctx, 0); err != nil {
+				return logJavDBStartupFailure(err, dryRun, logger)
+			}
 			logger.Info("JavDB startup check passed", "list_id", listID, "list_count", len(lists), "dry_run", dryRun)
 			return true
 		}
@@ -390,6 +381,22 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, dryRu
 		"reason", reason,
 		"list_id", listID,
 		"list_count", len(lists),
+		"dry_run", dryRun,
+	)
+	return false
+}
+
+func logJavDBStartupFailure(err error, dryRun bool, logger *slog.Logger) bool {
+	code := appapi.Classify(err)
+	field := "javdb"
+	if code == appapi.CodeAuth {
+		field = "JW_JAVDB_TOKEN"
+	}
+	logger.Error("JavDB startup check failed",
+		"field", field,
+		"reason", err.Error(),
+		"error_code", code,
+		"permanent", appapi.IsPermanent(err),
 		"dry_run", dryRun,
 	)
 	return false

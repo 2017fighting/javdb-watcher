@@ -141,6 +141,30 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			entries = append(entries, fmt.Sprintf(`{"id":%q,"name":"list-%d","privacy":"open","is_default":false,"movies_count":1}`, id, i))
 		}
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"lists":[` + strings.Join(entries, ",") + `]}}`))
+	case "/api/v2/tags":
+		if c.method != http.MethodGet {
+			f.violate("tags method = %s, want GET", c.method)
+		}
+		if got := c.header.Get("authorization"); got != "Bearer "+f.wantToken {
+			_, _ = w.Write([]byte(`{"success":0,"action":"JWTVerificationError","message":"token invalid","data":null}`))
+			return
+		}
+		if got := c.header.Get("accept-language"); got != "zh-CN" {
+			f.violate("tags accept-language = %q, want zh-CN", got)
+		}
+		if got := c.header.Get("x-jd-device"); got != f.deviceID {
+			f.violate("tags x-jd-device = %q, want %q", got, f.deviceID)
+		}
+		if !verifyV2(c, appapi.Device{ID: f.deviceID, Secret: f.secret}) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"success":0,"action":"InvalidSignature","message":"bad request signature","data":null}`))
+			return
+		}
+		q, _ := url.ParseQuery(c.query)
+		if got := q.Get("type"); got != "0" {
+			f.violate("tags type = %q, want 0", got)
+		}
+		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"tags":[]}}`))
 	default:
 		f.violate("unexpected request path %q", r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
@@ -212,8 +236,7 @@ func requireNoViolations(t *testing.T, f *fakeJavDB) {
 }
 
 func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
-	f, srv := newFakeJavDB(t, "bad-token")
-	f.listsBody = `{"success":0,"action":"JWTVerificationError","message":"token invalid","data":null}`
+	f, srv := newFakeJavDB(t, "good-token", "k4EVE4")
 
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "bad-token",
@@ -245,6 +268,25 @@ func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
 		t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
 	}
 	requireNoViolations(t, f)
+
+	f.mu.Lock()
+	requests := append([]recordedRequest(nil), f.requests...)
+	f.mu.Unlock()
+	sawLists, sawTags := false, false
+	for _, req := range requests {
+		switch req.path {
+		case "/api/v1/lists/simple":
+			sawLists = true
+		case "/api/v2/tags":
+			sawTags = req.method == http.MethodGet && req.header.Get("authorization") == "Bearer bad-token"
+		}
+	}
+	if !sawLists {
+		t.Error("startup did not call anonymous lists probe")
+	}
+	if !sawTags {
+		t.Error("startup did not call token-required tags probe with Authorization: Bearer bad-token")
+	}
 }
 
 func TestStartupListIDMissingExitsOneNamingIDAndCount(t *testing.T) {
@@ -350,8 +392,8 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 	f.mu.Lock()
 	requests := append([]recordedRequest(nil), f.requests...)
 	f.mu.Unlock()
-	if len(requests) != 3 {
-		t.Fatalf("requests = %d, want 3 (register + list page 1 + empty page 2)", len(requests))
+	if len(requests) != 4 {
+		t.Fatalf("requests = %d, want 4 (register + list page 1 + empty page 2 + tags)", len(requests))
 	}
 	if requests[0].method != http.MethodPost || requests[0].path != "/api/v2/devices" {
 		t.Errorf("first request = %s %s", requests[0].method, requests[0].path)
@@ -369,6 +411,20 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 	}
 	if got := requests[1].header.Get("accept-language"); got != "zh-CN" {
 		t.Errorf("accept-language = %q, want zh-CN", got)
+	}
+	if requests[3].method != http.MethodGet || requests[3].path != "/api/v2/tags" {
+		t.Errorf("fourth request = %s %s", requests[3].method, requests[3].path)
+	}
+	if got := requests[3].header.Get("authorization"); got != "Bearer token-secret-value" {
+		t.Errorf("tags authorization = %q, want Bearer token-secret-value", got)
+	}
+	for _, header := range []string{"x-jd-ts", "x-jd-nonce", "x-jd-sign", "x-jd-device"} {
+		if requests[3].header.Get(header) == "" {
+			t.Errorf("tags request missing %s", header)
+		}
+	}
+	if q, _ := url.ParseQuery(requests[3].query); q.Get("type") != "0" {
+		t.Errorf("tags type = %q, want 0", q.Get("type"))
 	}
 }
 
