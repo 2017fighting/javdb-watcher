@@ -1,16 +1,28 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/2017fighting/javdb-watcher/internal/storetest"
 )
 
-var binaryPath string
+var binaryPath, testDSN string
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "javdb-watcher-test-*")
@@ -25,7 +37,15 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "build binary: %v\n%s", err, out)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	cleanup, dsn, err := storetest.NewSchemaRaw()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	testDSN = dsn
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 const validConfig = `javdb:
@@ -75,7 +95,7 @@ func runBinary(t *testing.T, configPath string, env map[string]string) (int, str
 func validEnv() map[string]string {
 	return map[string]string{
 		"JW_JAVDB_TOKEN":  "token-secret-value",
-		"JW_DATABASE_URL": "postgres://user:db-secret-value@db/javdb",
+		"JW_DATABASE_URL": testDSN,
 	}
 }
 
@@ -686,11 +706,16 @@ log:
 func TestSecretsNeverAppearInLogs(t *testing.T) {
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":   "token-secret-value",
-		"JW_DATABASE_URL":  "postgres://user:db-secret-value@db/javdb",
+		"JW_DATABASE_URL":  testDSN,
 		"JW_QBT_PASSWORD":  "qbt-secret-value",
 		"JW_MTEAM_API_KEY": "mteam-secret-value",
 	}
-	secrets := []string{"token-secret-value", "db-secret-value", "qbt-secret-value", "mteam-secret-value"}
+	secrets := []string{"token-secret-value", "qbt-secret-value", "mteam-secret-value", testDSN}
+	if u, err := url.Parse(testDSN); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			secrets = append(secrets, pw)
+		}
+	}
 
 	t.Run("successful startup", func(t *testing.T) {
 		code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
@@ -706,7 +731,7 @@ func TestSecretsNeverAppearInLogs(t *testing.T) {
 
 	t.Run("rejected startup", func(t *testing.T) {
 		envMissingToken := map[string]string{
-			"JW_DATABASE_URL":  env["JW_DATABASE_URL"],
+			"JW_DATABASE_URL":  "postgres://user:db-secret-value@db/javdb",
 			"JW_QBT_PASSWORD":  env["JW_QBT_PASSWORD"],
 			"JW_MTEAM_API_KEY": env["JW_MTEAM_API_KEY"],
 		}
@@ -714,10 +739,154 @@ func TestSecretsNeverAppearInLogs(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 		}
-		for _, secret := range secrets {
+		for _, secret := range append(secrets[:3], "db-secret-value") {
 			if strings.Contains(raw, secret) {
 				t.Errorf("secret %q leaked into logs:\n%s", secret, raw)
 			}
 		}
 	})
+}
+
+func quietLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+}
+
+func TestRunUnreachableExitsOneAfterBudget(t *testing.T) {
+	old := connectBudget
+	connectBudget = 250 * time.Millisecond
+	defer func() { connectBudget = old }()
+
+	path := writeConfig(t, validConfig)
+	start := time.Now()
+	code := run([]string{"-config", path}, func(key string) (string, bool) {
+		switch key {
+		case "JW_JAVDB_TOKEN":
+			return "token-secret-value", true
+		case "JW_DATABASE_URL":
+			return "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1", true
+		}
+		return "", false
+	})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("exit took %s, want bounded ~250ms", elapsed)
+	}
+}
+
+func TestRunSuccessReturnsZero(t *testing.T) {
+	old := connectBudget
+	connectBudget = 5 * time.Second
+	defer func() { connectBudget = old }()
+
+	path := writeConfig(t, validConfig)
+	code := run([]string{"-config", path}, func(key string) (string, bool) {
+		switch key {
+		case "JW_JAVDB_TOKEN":
+			return "token-secret-value", true
+		case "JW_DATABASE_URL":
+			return testDSN, true
+		}
+		return "", false
+	})
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+}
+
+func TestRunMigrationFailureExitsOneWithoutRetry(t *testing.T) {
+	admin, schema, dsn := storetest.NewSchema(t)
+	if _, err := admin.Exec(context.Background(), fmt.Sprintf(`CREATE TABLE "%s".task (movie_id text PRIMARY KEY)`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"JW_JAVDB_TOKEN":  "token-secret-value",
+		"JW_DATABASE_URL": dsn,
+	}
+	start := time.Now()
+	code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("migration failure retried: took %s", elapsed)
+	}
+}
+
+func startDelayedProxy(t *testing.T, target string) (addr string, release func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var ready atomic.Bool
+	release = func() { ready.Store(true) }
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !ready.Load() {
+				_ = conn.Close()
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, c) }()
+				_, _ = io.Copy(c, up)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), release
+}
+
+func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
+	admin, schema, dsn := storetest.NewSchema(t)
+	baseCfg, err := pgxpool.ParseConfig(storetest.BaseDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := net.JoinHostPort(baseCfg.ConnConfig.Host, strconv.Itoa(int(baseCfg.ConnConfig.Port)))
+	proxyAddr, release := startDelayedProxy(t, target)
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = proxyAddr
+	proxyDSN := u.String()
+
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		release()
+	}()
+
+	env := map[string]string{
+		"JW_JAVDB_TOKEN":  "token-secret-value",
+		"JW_DATABASE_URL": proxyDSN,
+	}
+	code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+	}
+	var exists bool
+	if err := admin.QueryRow(context.Background(), `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.tables
+			WHERE table_schema = $1 AND table_name = 'task'
+		)
+	`, schema).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatal("task table missing after recovered startup")
+	}
 }
