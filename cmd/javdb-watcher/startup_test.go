@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 )
 
@@ -544,6 +546,76 @@ http:
 	} {
 		if !strings.Contains(string(body), name) {
 			t.Errorf("/metrics missing %q", name)
+		}
+	}
+}
+
+func startupForMetricsTest(t *testing.T, config string, env map[string]string) (*app, string) {
+	t.Helper()
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
+	javdbHost = srv.URL
+	qbtURLOverride = qbtSrv.URL
+	var buf bytes.Buffer
+	logOutput = &buf
+	t.Cleanup(func() {
+		javdbHost = oldHost
+		logOutput = oldOut
+		qbtURLOverride = oldQBT
+	})
+	a, code := startup([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	})
+	if code != 0 {
+		t.Fatalf("startup code = %d, want 0; output:\n%s", code, buf.String())
+	}
+	t.Cleanup(a.store.Close)
+	return a, buf.String()
+}
+
+func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
+	a, raw := startupForMetricsTest(t, validConfig, validEnv())
+	if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 0 {
+		t.Errorf("jw_mteam_configured = %v, want 0", got)
+	}
+	warns := 0
+	for _, line := range parseLogLines(raw) {
+		if line["level"] == "warn" {
+			warns++
+			if !strings.Contains(fmt.Sprint(line["msg"]), "M-Team is not configured") {
+				t.Errorf("unexpected warn: %v", line)
+			}
+			if line["mteam_configured"] != false {
+				t.Errorf("warn mteam_configured = %v, want false", line["mteam_configured"])
+			}
+		}
+	}
+	if warns != 1 {
+		t.Errorf("warn count = %d, want exactly 1; output:\n%s", warns, raw)
+	}
+}
+
+func TestStartupWithMTeamConfiguresMetricAndClient(t *testing.T) {
+	config := validConfig + `mteam:
+  enabled: true
+`
+	env := validEnv()
+	env["JW_MTEAM_API_KEY"] = "mteam-secret-value"
+	a, raw := startupForMetricsTest(t, config, env)
+	if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 1 {
+		t.Errorf("jw_mteam_configured = %v, want 1", got)
+	}
+	if a.mteam == nil {
+		t.Error("configured startup did not build an M-Team client")
+	}
+	if strings.Contains(raw, "mteam-secret-value") {
+		t.Errorf("M-Team api key leaked into startup logs:\n%s", raw)
+	}
+	for _, line := range parseLogLines(raw) {
+		if line["level"] == "warn" {
+			t.Errorf("unexpected warn with M-Team configured: %v", line)
 		}
 	}
 }
