@@ -101,6 +101,45 @@ func runtimeEnvLookup(env map[string]string) func(string) (string, bool) {
 	}
 }
 
+type manualTicker struct{ ch chan time.Time }
+
+func (t *manualTicker) Chan() <-chan time.Time { return t.ch }
+func (t *manualTicker) Stop()                  {}
+
+type manualClock struct {
+	mu      sync.Mutex
+	tickers []*manualTicker
+	created chan struct{}
+}
+
+func newManualClock() *manualClock { return &manualClock{created: make(chan struct{}, 2)} }
+
+func (c *manualClock) NewTicker(time.Duration) loopTicker {
+	t := &manualTicker{ch: make(chan time.Time, 1)}
+	c.mu.Lock()
+	c.tickers = append(c.tickers, t)
+	c.mu.Unlock()
+	select {
+	case c.created <- struct{}{}:
+	default:
+	}
+	return t
+}
+
+// Tick advances every loop ticker by one explicit tick.
+func (c *manualClock) Tick() {
+	c.mu.Lock()
+	tickers := append([]*manualTicker(nil), c.tickers...)
+	c.mu.Unlock()
+	now := time.Now()
+	for _, t := range tickers {
+		select {
+		case t.ch <- now:
+		default:
+		}
+	}
+}
+
 func TestRuntimeTerminalPauseKeepsProcessAliveAndRestartResets(t *testing.T) {
 	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
 	t.Cleanup(func() {
@@ -151,6 +190,10 @@ http:
 	}
 
 	rt := newRuntimeApp(a)
+	clock := newManualClock()
+	rounds := make(chan string, 4)
+	rt.clock = clock
+	rt.onRoundDone = func(loop string) { rounds <- loop }
 	if err := rt.start(); err != nil {
 		a.store.Close()
 		t.Fatalf("start runtime: %v", err)
@@ -168,6 +211,14 @@ http:
 	case <-a.paused.Done():
 	case <-time.After(3 * time.Second):
 		t.Fatal("runtime token failure did not trigger terminal pause")
+	}
+	select {
+	case loop := <-rounds:
+		if loop != "poll" {
+			t.Fatalf("first completed loop = %q, want poll", loop)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("poll loop did not finish the failing round")
 	}
 	if rt.ctx.Err() != nil {
 		t.Fatal("runtime context cancelled on terminal pause; process must stay up")
@@ -217,9 +268,26 @@ http:
 	}
 
 	requestsAtPause := javdb.total()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-clock.created:
+	case <-time.After(3 * time.Second):
+		t.Fatal("poll loop did not register its ticker")
+	}
+	// Advance one explicit tick: the paused loop must still send nothing upstream.
+	clock.Tick()
+	select {
+	case <-rt.pollLoopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("poll loop did not stop after terminal pause")
+	}
 	if got := javdb.total(); got != requestsAtPause {
 		t.Errorf("javdb requests after pause = %d, want %d (no upstream requests)", got, requestsAtPause)
+	}
+	if got := testutil.ToFloat64(a.metrics.LoopIterations.WithLabelValues("poll", "error")); got != 1 {
+		t.Errorf("poll error iterations after explicit tick = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(a.metrics.LoopIterations.WithLabelValues("poll", "ok")); got != 0 {
+		t.Errorf("poll ok iterations after explicit tick = %v, want 0", got)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
