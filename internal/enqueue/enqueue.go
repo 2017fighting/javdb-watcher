@@ -12,17 +12,13 @@ import (
 	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
+	"github.com/2017fighting/javdb-watcher/internal/loopops"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/pin"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
-)
-
-const (
-	retryBaseDelay = time.Minute
-	retryMaxDelay  = 30 * time.Minute
 )
 
 // Outcome is what one enqueue attempt did with a todo.
@@ -167,7 +163,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	}
 	magnets, err := e.javdb.Magnets(ctx, todo.MovieID)
 	if err != nil {
-		e.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+		loopops.RecordUpstreamError(e.metrics, "javdb", appapi.IsPermanent(err))
 		if !appapi.IsAuthError(err) {
 			e.logger.Error(e.loop+" read magnets failed",
 				"loop", e.loop,
@@ -327,7 +323,7 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 			}
 			magnets, err := e.javdb.Magnets(ctx, v.MovieID)
 			if err != nil {
-				e.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				loopops.RecordUpstreamError(e.metrics, "javdb", appapi.IsPermanent(err))
 				if !appapi.IsAuthError(err) {
 					e.logger.Error(e.loop+" re-read magnets for retry failed",
 						"loop", e.loop,
@@ -394,7 +390,7 @@ func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number s
 	}
 	alreadyExists, err := e.ensureAdded(ctx, v.Infohash, number, v.Source, v.Payload)
 	if err != nil {
-		e.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
+		loopops.RecordUpstreamError(e.metrics, "qbittorrent", qbittorrent.IsPermanent(err))
 		if qbittorrent.IsLoginFailure(err) {
 			// Login failure is a transient round-level skip: keep the version
 			// pending with no backoff so the next round probes immediately.
@@ -444,29 +440,12 @@ func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number s
 	return true, nil
 }
 
-func retryBackoff(attempt int) time.Duration {
-	if attempt < 1 {
-		attempt = 1
-	}
-	delay := retryBaseDelay
-	for i := 1; i < attempt; i++ {
-		if delay >= retryMaxDelay/2 {
-			return retryMaxDelay
-		}
-		delay *= 2
-	}
-	if delay > retryMaxDelay {
-		return retryMaxDelay
-	}
-	return delay
-}
-
 func (e *Enqueuer) recordAddFailure(ctx context.Context, v store.Version, number string, err error) error {
 	if qbittorrent.IsPermanent(err) {
 		return e.markVersionFailed(ctx, v, number, err.Error())
 	}
 	attempt := v.Attempts + 1
-	nextAttemptAt := e.nowFn().Add(retryBackoff(attempt))
+	nextAttemptAt := e.nowFn().Add(loopops.Backoff(attempt))
 	updated, uerr := e.store.RecordVersionTransientError(ctx, v.Infohash, err.Error(), nextAttemptAt)
 	if uerr != nil {
 		e.logger.Error(e.loop+" record version transient failure failed",
@@ -545,14 +524,6 @@ func (e *Enqueuer) ensureAdded(ctx context.Context, infohash, number, source str
 	}
 	e.metrics.RecordUpstream("qbittorrent", "ok")
 	return already, nil
-}
-
-func (e *Enqueuer) recordUpstreamError(upstream string, err error, permanent bool) {
-	if permanent {
-		e.metrics.RecordUpstream(upstream, "permanent")
-		return
-	}
-	e.metrics.RecordUpstream(upstream, "transient")
 }
 
 func selectMagnet(magnets []appapi.Magnet) (pin.Candidate, bool) {
