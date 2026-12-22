@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -454,5 +456,94 @@ func TestStartupQBTLoginUsesConfiguredCredentials(t *testing.T) {
 	}
 	if strings.Contains(raw, "qbt-secret-value") {
 		t.Errorf("qbt password leaked into logs:\n%s", raw)
+	}
+}
+
+func TestRuntimeServesMetricsOnConfiguredPort(t *testing.T) {
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	_, qbtSrv := newFakeQBTLoginOK(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	config := fmt.Sprintf(`javdb:
+  list_id: k4EVE4
+qbt:
+  url: http://qbittorrent.example:8082
+loop:
+  poll: 0
+  subscription: 0
+http:
+  metrics_listen: %q
+`, addr)
+
+	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
+	javdbHost = srv.URL
+	qbtURLOverride = qbtSrv.URL
+	var buf bytes.Buffer
+	logOutput = &buf
+	t.Cleanup(func() {
+		javdbHost = oldHost
+		logOutput = oldOut
+		qbtURLOverride = oldQBT
+	})
+
+	env := validEnv()
+	a, code := startup([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	})
+	if code != 0 {
+		t.Fatalf("startup code = %d, want 0; output:\n%s", code, buf.String())
+	}
+	rt := newRuntimeApp(a)
+	if err := rt.start(); err != nil {
+		a.store.Close()
+		t.Fatalf("start runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rt.stop(ctx)
+	})
+
+	for _, path := range []string{"/metrics", "/healthz", "/readyz"} {
+		if path == "/metrics" {
+			continue
+		}
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	resp, err := http.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	for _, name := range []string{
+		"jw_mteam_configured", "jw_loop_last_success_timestamp_seconds",
+		"jw_loop_iterations_total", "jw_paused", "jw_dry_run",
+		"jw_upstream_requests_total", "jw_add_pending_count",
+		"jw_add_pending_oldest_age_seconds", "jw_handoffs_total",
+		"jw_skipped_total", "jw_screen_vocabulary_ok",
+		"jw_list_items_waiting_for_magnet", "jw_list_removals_pending",
+	} {
+		if !strings.Contains(string(body), name) {
+			t.Errorf("/metrics missing %q", name)
+		}
 	}
 }

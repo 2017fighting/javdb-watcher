@@ -183,16 +183,6 @@ func (m *Metrics) SetPaused(reason string, paused bool) {
 	m.Paused.WithLabelValues(reason).Set(0)
 }
 
-// RecordLoopIteration counts one loop round outcome.
-func (m *Metrics) RecordLoopIteration(loop string, err error) {
-	if err != nil {
-		m.LoopIterations.WithLabelValues(loop, "error").Inc()
-		return
-	}
-	m.LoopIterations.WithLabelValues(loop, "ok").Inc()
-	m.LoopLastSuccess.WithLabelValues(loop).Set(float64(time.Now().Unix()))
-}
-
 // RecordLoopSuccess sets the last-success timestamp for a loop.
 func (m *Metrics) RecordLoopSuccess(loop string, at time.Time) {
 	m.LoopLastSuccess.WithLabelValues(loop).Set(float64(at.Unix()))

@@ -371,7 +371,17 @@ func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 		t.Fatalf("version = %+v", got)
 	}
 
-	// QBT request shape: login (fixture), properties, then add with only urls and category.
+	// QBT request order: login (fixture), properties, then add.
+	var qbtPaths []string
+	for _, req := range fx.qbtRequests() {
+		qbtPaths = append(qbtPaths, req.path)
+	}
+	wantQbtPaths := "/api/v2/auth/login,/api/v2/torrents/properties,/api/v2/torrents/add"
+	if strings.Join(qbtPaths, ",") != wantQbtPaths {
+		t.Fatalf("qbt request paths = %v, want %s", qbtPaths, wantQbtPaths)
+	}
+
+	// QBT request shape: add carries only urls and category.
 	addReqs := 0
 	for _, req := range fx.qbtRequests() {
 		if req.path != "/api/v2/torrents/add" {
@@ -445,6 +455,21 @@ func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 		if line["seen"] != float64(2) || line["handed_off"] != float64(1) || line["waiting_for_magnet"] != float64(1) {
 			t.Errorf("summary fields wrong: %v", line)
 		}
+	}
+	sawHandedOffDebug, sawWaitingDebug := false, false
+	for _, line := range lines {
+		if line["level"] != "debug" {
+			continue
+		}
+		if line["msg"] == "poll item handed off" && line["movie_id"] == "movieA" && line["infohash"] == hashA {
+			sawHandedOffDebug = true
+		}
+		if line["msg"] == "poll item waiting for magnet" && line["movie_id"] == "movieB" {
+			sawWaitingDebug = true
+		}
+	}
+	if !sawHandedOffDebug || !sawWaitingDebug {
+		t.Errorf("missing per-item debug logs: handedOff=%v waiting=%v; logs=%v", sawHandedOffDebug, sawWaitingDebug, lines)
 	}
 }
 
@@ -605,17 +630,14 @@ func TestPollRoundAllNoMagnetChecksAllItemsEveryRound(t *testing.T) {
 		if err := fx.loop.Round(context.Background()); err != nil {
 			t.Fatalf("Round %d: %v", round, err)
 		}
-		if got := len(magnetsCalls(fx)); got != 50 {
-			// map counts unique movies; count requests instead
-			requests := 0
-			for _, req := range fx.javdbRequests() {
-				if strings.HasSuffix(req.path, "/magnets") {
-					requests++
-				}
+		requests := 0
+		for _, req := range fx.javdbRequests() {
+			if strings.HasSuffix(req.path, "/magnets") {
+				requests++
 			}
-			if requests != round*50 {
-				t.Fatalf("round %d magnet requests = %d, want %d", round, requests, round*50)
-			}
+		}
+		if requests != round*50 {
+			t.Fatalf("round %d magnet requests = %d, want %d", round, requests, round*50)
 		}
 		if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 50 {
 			t.Errorf("round %d waiting_for_magnet = %v, want 50", round, got)

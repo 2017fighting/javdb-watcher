@@ -2,34 +2,64 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/config"
+	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/poll"
+	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
 
 var (
-	connectBudget           = 60 * time.Second
-	javdbHost               = appapi.DefaultHost
-	logOutput     io.Writer = os.Stdout
+	connectBudget            = 60 * time.Second
+	javdbHost                = appapi.DefaultHost
+	qbtURLOverride           = ""
+	logOutput      io.Writer = os.Stdout
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.LookupEnv))
+	os.Exit(runServe(os.Args[1:], os.LookupEnv))
 }
 
+// run performs startup checks only and returns the resulting exit code. The
+// binary entry point runServe uses the same startup path before serving.
 func run(args []string, lookupEnv func(string) (string, bool)) int {
+	a, code := startup(args, lookupEnv)
+	if code != 0 {
+		return code
+	}
+	a.store.Close()
+	return 0
+}
+
+type app struct {
+	cfg     config.Config
+	logger  *slog.Logger
+	store   *store.Store
+	javdb   *appapi.Client
+	qbt     *qbittorrent.Client
+	metrics *obs.Metrics
+}
+
+func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	fs := flag.NewFlagSet("javdb-watcher", flag.ContinueOnError)
 	configPath := fs.String("config", "/etc/javdb-watcher/config.yaml", "path to config.yaml")
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return nil, 2
 	}
 
 	cfg, errs := config.Load(*configPath, lookupEnv)
@@ -57,10 +87,17 @@ func run(args []string, lookupEnv func(string) (string, bool)) int {
 			logger.Error("invalid configuration", "field", err.Field, "reason", err.Reason)
 		}
 		logger.Error("configuration rejected", "invalid", len(errs))
-		return 1
+		return nil, 1
 	}
 
 	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format)
+
+	metrics := obs.New()
+	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
+	metrics.SetMTeamConfigured(mteamConfigured)
+	if !mteamConfigured {
+		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false)
+	}
 
 	client := &appapi.Client{
 		Host:     javdbHost,
@@ -70,16 +107,151 @@ func run(args []string, lookupEnv func(string) (string, bool)) int {
 	}
 	if !checkJavDB(context.Background(), client, cfg.JavDB.ListID, logger) {
 		logger.Error("startup checks failed", "invalid", 1)
-		return 1
+		return nil, 1
 	}
 
 	st, err := store.Open(context.Background(), cfg.DatabaseURL, connectBudget)
 	if err != nil {
 		logger.Error("database startup failed", "field", "JW_DATABASE_URL", "reason", err.Error())
+		logger.Error("startup checks failed", "invalid", 1)
+		return nil, 1
+	}
+
+	qbtURL := cfg.QBT.URL
+	if qbtURLOverride != "" {
+		qbtURL = qbtURLOverride
+	}
+	qbtClient := qbittorrent.NewClient(qbtURL, cfg.QBT.Username, cfg.QBTPassword, nil)
+	if err := qbtClient.Login(context.Background()); err != nil {
+		logger.Error("qBittorrent login failed", "field", "qbt", "reason", err.Error())
+		logger.Error("startup checks failed", "invalid", 1)
+		st.Close()
+		return nil, 1
+	}
+	logger.Info("qBittorrent login verified")
+
+	return &app{
+		cfg:     cfg,
+		logger:  logger,
+		store:   st,
+		javdb:   client,
+		qbt:     qbtClient,
+		metrics: metrics,
+	}, 0
+}
+
+type runtimeApp struct {
+	*app
+	pollLoop *poll.Loop
+	server   *http.Server
+	listener net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+func newRuntimeApp(a *app) *runtimeApp {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &runtimeApp{
+		app:    a,
+		ctx:    ctx,
+		cancel: cancel,
+		pollLoop: poll.New(poll.Options{
+			ListID:      a.cfg.JavDB.ListID,
+			Category:    a.cfg.QBT.Category,
+			MaxPerRound: a.cfg.Loop.MaxPerRound,
+			JavDB:       a.javdb,
+			QBT:         a.qbt,
+			Store:       a.store,
+			Metrics:     a.metrics,
+			Logger:      a.logger,
+		}),
+	}
+}
+
+func (rt *runtimeApp) start() error {
+	ln, err := net.Listen("tcp", rt.cfg.HTTP.MetricsListen)
+	if err != nil {
+		return err
+	}
+	rt.listener = ln
+	rt.server = &http.Server{Handler: rt.metrics.Handler()}
+	rt.wg.Add(1)
+	go func() {
+		defer rt.wg.Done()
+		if err := rt.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			rt.logger.Error("metrics server stopped", "error", err.Error())
+		}
+	}()
+	if rt.cfg.Loop.Poll > 0 {
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			rt.runPollLoop()
+		}()
+	}
+	return nil
+}
+
+func (rt *runtimeApp) runPollLoop() {
+	rt.pollLoop.Round(rt.ctx)
+	ticker := time.NewTicker(rt.cfg.Loop.Poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-rt.ctx.Done():
+			return
+		case <-ticker.C:
+			rt.pollLoop.Round(rt.ctx)
+		}
+	}
+}
+
+func (rt *runtimeApp) stop(ctx context.Context) {
+	rt.cancel()
+	if rt.server != nil {
+		_ = rt.server.Shutdown(ctx)
+	}
+	done := make(chan struct{})
+	go func() {
+		rt.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if rt.server != nil {
+			_ = rt.server.Close()
+		}
+	}
+	rt.store.Close()
+}
+
+func runServe(args []string, lookupEnv func(string) (string, bool)) int {
+	a, code := startup(args, lookupEnv)
+	if code != 0 {
+		return code
+	}
+	rt := newRuntimeApp(a)
+	if err := rt.start(); err != nil {
+		a.logger.Error("metrics listener failed", "field", "http.metrics_listen", "reason", err.Error())
+		a.logger.Error("startup checks failed", "invalid", 1)
+		a.store.Close()
 		return 1
 	}
-	logger.Info("database ready")
-	st.Close()
+	a.logger.Info("javdb-watcher started",
+		"metrics_listen", rt.listener.Addr().String(),
+		"poll_interval", a.cfg.Loop.Poll.String(),
+		"subscription_interval", a.cfg.Loop.Subscription.String(),
+	)
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	<-sigCtx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rt.stop(shutdownCtx)
 	return 0
 }
 
