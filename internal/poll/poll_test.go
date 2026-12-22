@@ -1029,3 +1029,85 @@ func TestPollRoundMarksVersionFailedWhenMagnetDisappearsUpstream(t *testing.T) {
 		t.Errorf("failed version changed to %q", got.State)
 	}
 }
+
+func TestPollRoundTreatsExistingInfohashAsSuccessWithoutExtraWrites(t *testing.T) {
+	checkHandedOff := func(t *testing.T, fx *fixture) {
+		t.Helper()
+		ctx := context.Background()
+		v, err := fx.store.VersionByMovieID(ctx, "movieA")
+		if err != nil {
+			t.Fatalf("version: %v", err)
+		}
+		if v.State != store.StateHandedOff || !v.ListRemovalPending || v.Attempts != 0 {
+			t.Fatalf("existing infohash version = %+v, want handed_off with removal pending and no attempts", v)
+		}
+		sawInfo := false
+		for _, line := range fx.logLines(t) {
+			if line["level"] == "error" {
+				t.Errorf("unexpected error log: %v", line)
+			}
+			if line["level"] == "info" && line["infohash"] == hashA && line["movie_id"] == "movieA" {
+				sawInfo = true
+			}
+		}
+		if !sawInfo {
+			t.Errorf("missing info log for already-present infohash; logs=%v", fx.logLines(t))
+		}
+		for _, req := range fx.qbtRequests() {
+			switch req.path {
+			case "/api/v2/auth/login", "/api/v2/torrents/properties", "/api/v2/torrents/add":
+			default:
+				t.Errorf("unexpected qbt request path %q; only existence check or add may be sent", req.path)
+			}
+		}
+		if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 1 {
+			t.Errorf("handoffs_total = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(fx.metrics.ListRemovalsPending); got != 1 {
+			t.Errorf("list_removals_pending = %v, want 1", got)
+		}
+		if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 0 {
+			t.Errorf("add_pending_count = %v, want 0", got)
+		}
+	}
+
+	newExistingFixture := func(t *testing.T) *fixture {
+		t.Helper()
+		fx := newFixture(t, 10)
+		fx.javdb.setItems([]map[string]string{
+			{"id": "movieA", "number": "ABC-001"},
+		}, []map[string]string{})
+		fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+		return fx
+	}
+
+	t.Run("properties reports infohash already present", func(t *testing.T) {
+		fx := newExistingFixture(t)
+		fx.qbt.setExisting(hashA, true)
+		if err := fx.loop.Round(context.Background()); err != nil {
+			t.Fatalf("Round: %v", err)
+		}
+		if got := len(addRequests(fx)); got != 0 {
+			t.Errorf("qbt add requests = %d, want 0 when properties already reports the hash", got)
+		}
+		checkHandedOff(t, fx)
+	})
+
+	t.Run("add response reports infohash already present", func(t *testing.T) {
+		fx := newExistingFixture(t)
+		fx.qbt.setAdd(http.StatusOK, "Torrent already exists")
+		if err := fx.loop.Round(context.Background()); err != nil {
+			t.Fatalf("Round: %v", err)
+		}
+		adds := addRequests(fx)
+		if len(adds) != 1 {
+			t.Fatalf("qbt add requests = %d, want 1", len(adds))
+		}
+		for _, forbidden := range []string{"savepath", "tags", "autoTMM", "category_change"} {
+			if adds[0].form.Has(forbidden) {
+				t.Errorf("add request carried %s: %v", forbidden, adds[0].form)
+			}
+		}
+		checkHandedOff(t, fx)
+	})
+}
