@@ -23,6 +23,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
+	"github.com/2017fighting/javdb-watcher/internal/subscribe"
 )
 
 var (
@@ -155,12 +156,13 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 
 type runtimeApp struct {
 	*app
-	pollLoop *poll.Loop
-	server   *http.Server
-	listener net.Listener
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	pollLoop      *poll.Loop
+	subscribeLoop *subscribe.Loop
+	server        *http.Server
+	listener      net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 func newRuntimeApp(a *app) *runtimeApp {
@@ -179,6 +181,17 @@ func newRuntimeApp(a *app) *runtimeApp {
 			Store:       a.store,
 			Metrics:     a.metrics,
 			Logger:      a.logger,
+		}),
+		subscribeLoop: subscribe.New(subscribe.Options{
+			Subscriptions: a.cfg.Subscriptions,
+			Category:      a.cfg.QBT.Category,
+			MaxPerRound:   a.cfg.Loop.MaxPerRound,
+			JavDB:         a.javdb,
+			MTeam:         a.mteam,
+			QBT:           a.qbt,
+			Store:         a.store,
+			Metrics:       a.metrics,
+			Logger:        a.logger,
 		}),
 	}
 }
@@ -204,6 +217,13 @@ func (rt *runtimeApp) start() error {
 			rt.runPollLoop()
 		}()
 	}
+	if rt.cfg.Loop.Subscription > 0 {
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			rt.runSubscriptionLoop()
+		}()
+	}
 	return nil
 }
 
@@ -217,6 +237,20 @@ func (rt *runtimeApp) runPollLoop() {
 			return
 		case <-ticker.C:
 			rt.pollLoop.Round(rt.ctx)
+		}
+	}
+}
+
+func (rt *runtimeApp) runSubscriptionLoop() {
+	rt.subscribeLoop.Round(rt.ctx)
+	ticker := time.NewTicker(rt.cfg.Loop.Subscription)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-rt.ctx.Done():
+			return
+		case <-ticker.C:
+			rt.subscribeLoop.Round(rt.ctx)
 		}
 	}
 }
