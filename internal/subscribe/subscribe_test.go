@@ -39,19 +39,31 @@ type recorded struct {
 }
 
 type fakeJavDB struct {
-	mu         sync.Mutex
-	srv        *httptest.Server
-	actorPages map[string]map[int][]map[string]string
-	magnets    map[string][]map[string]any
-	requests   []recorded
-	onWorks    func(actorID string)
+	mu           sync.Mutex
+	srv          *httptest.Server
+	actorPages   map[string]map[int][]map[string]string
+	listPages    map[int][]map[string]string
+	magnets      map[string][]map[string]any
+	details      map[string]map[string]any
+	vocab        []map[string]any
+	vocabFailure bool
+	requests     []recorded
+	onWorks      func(actorID string)
+	onDetail     func(movieID string)
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
 	t.Helper()
 	f := &fakeJavDB{
 		actorPages: map[string]map[int][]map[string]string{},
+		listPages:  map[int][]map[string]string{},
 		magnets:    map[string][]map[string]any{},
+		details:    map[string]map[string]any{},
+		vocab: []map[string]any{
+			{"id": "8", "name": "精選綜合"},
+			{"id": "10", "name": "4 小時以上作品"},
+			{"id": "28", "name": "單體作品"},
+		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -69,16 +81,43 @@ func (f *fakeJavDB) setActorPages(actorID string, pages ...[]map[string]string) 
 	}
 }
 
+func (f *fakeJavDB) setListPages(pages ...[]map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listPages = map[int][]map[string]string{}
+	for i, page := range pages {
+		f.listPages[i+1] = page
+	}
+}
+
 func (f *fakeJavDB) setMagnets(movieID string, rows ...map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.magnets[movieID] = rows
 }
 
+func (f *fakeJavDB) setDetail(movieID string, movie map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.details[movieID] = movie
+}
+
+func (f *fakeJavDB) setVocabFailure(fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.vocabFailure = fail
+}
+
 func (f *fakeJavDB) setOnWorks(fn func(actorID string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.onWorks = fn
+}
+
+func (f *fakeJavDB) setOnDetail(fn func(movieID string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onDetail = fn
 }
 
 func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
@@ -93,15 +132,47 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, rec)
 	onWorks := f.onWorks
+	onDetail := f.onDetail
 	f.mu.Unlock()
 
 	switch {
 	case r.URL.Path == "/api/v2/devices":
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"device_id":"fake-device","device_secret":"fake-secret"}}`))
+	case r.URL.Path == "/api/v2/tags":
+		f.mu.Lock()
+		failure := f.vocabFailure
+		vocab := append([]map[string]any(nil), f.vocab...)
+		f.mu.Unlock()
+		if failure {
+			writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": "不是词表"})
+			return
+		}
+		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"tags": vocab}})
+	case strings.HasPrefix(r.URL.Path, "/api/v4/movies/"):
+		movieID := strings.TrimPrefix(r.URL.Path, "/api/v4/movies/")
+		if onDetail != nil {
+			onDetail(movieID)
+		}
+		f.mu.Lock()
+		movie := f.details[movieID]
+		if movie == nil {
+			movie = map[string]any{
+				"id":           movieID,
+				"number":       "N-" + movieID,
+				"title":        "Title " + movieID,
+				"release_date": "2026-12-22",
+				"tags":         []map[string]string{},
+			}
+		}
+		f.mu.Unlock()
+		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movie": movie}})
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/lists/") && strings.HasSuffix(r.URL.Path, "/movie_actions"):
+		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": nil})
 	case r.URL.Path == "/api/v1/movies/tags":
 		q, _ := url.ParseQuery(rec.query)
 		filter := q.Get("filter_by")
-		if strings.HasPrefix(filter, "0:a:") {
+		switch {
+		case strings.HasPrefix(filter, "0:a:"):
 			actorID := strings.TrimPrefix(filter, "0:a:")
 			if onWorks != nil {
 				onWorks(actorID)
@@ -110,6 +181,14 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Sscanf(q.Get("page"), "%d", &page)
 			f.mu.Lock()
 			movies := append([]map[string]string(nil), f.actorPages[actorID][page]...)
+			f.mu.Unlock()
+			writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movies": movies}})
+			return
+		case strings.HasPrefix(filter, "0:l:"):
+			var page int
+			_, _ = fmt.Sscanf(q.Get("page"), "%d", &page)
+			f.mu.Lock()
+			movies := append([]map[string]string(nil), f.listPages[page]...)
 			f.mu.Unlock()
 			writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"movies": movies}})
 			return
@@ -209,9 +288,12 @@ type fixture struct {
 	loop    *subscribe.Loop
 	opts    subscribe.Options
 	store   *store.Store
+	api     *appapi.Client
+	qc      *qbittorrent.Client
 	javdb   *fakeJavDB
 	qbt     *fakeQBT
 	metrics *obs.Metrics
+	logger  *slog.Logger
 	logs    *bytes.Buffer
 	clock   *time.Time
 }
@@ -258,7 +340,10 @@ func newFixture(t *testing.T, maxPerRound int, subs ...config.Subscription) *fix
 		Now:           func() time.Time { return clock },
 	}
 	loop := subscribe.New(opts)
-	return &fixture{loop: loop, opts: opts, store: st, javdb: javdb, qbt: qbt, metrics: metrics, logs: &logs, clock: &clock}
+	return &fixture{
+		loop: loop, opts: opts, store: st, api: api, qc: qc,
+		javdb: javdb, qbt: qbt, metrics: metrics, logger: logger, logs: &logs, clock: &clock,
+	}
 }
 
 func (fx *fixture) setNow(t time.Time) {
@@ -308,6 +393,30 @@ func (fx *fixture) magnetCalls() map[string]int {
 		}
 	}
 	return out
+}
+
+func (fx *fixture) vocabCalls() int {
+	n := 0
+	for _, req := range fx.javdbRequests() {
+		if req.path == "/api/v2/tags" {
+			n++
+		}
+	}
+	return n
+}
+
+func (fx *fixture) detailCalls() map[string]int {
+	out := map[string]int{}
+	for _, req := range fx.javdbRequests() {
+		if strings.HasPrefix(req.path, "/api/v4/movies/") {
+			out[strings.TrimPrefix(req.path, "/api/v4/movies/")]++
+		}
+	}
+	return out
+}
+
+func (fx *fixture) restartLoop() {
+	fx.loop = subscribe.New(fx.opts)
 }
 
 func (fx *fixture) logLines(t *testing.T) []map[string]any {
