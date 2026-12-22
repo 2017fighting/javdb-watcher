@@ -118,7 +118,14 @@ type releaseWorkflow struct {
 	} `yaml:"on"`
 	Permissions map[string]string `yaml:"permissions"`
 	Jobs        map[string]struct {
-		Needs any `yaml:"needs"`
+		Needs    any               `yaml:"needs"`
+		Env      map[string]string `yaml:"env"`
+		Services map[string]struct {
+			Image   string            `yaml:"image"`
+			Env     map[string]string `yaml:"env"`
+			Ports   []string          `yaml:"ports"`
+			Options string            `yaml:"options"`
+		} `yaml:"services"`
 		Steps []struct {
 			ID   string         `yaml:"id"`
 			Name string         `yaml:"name"`
@@ -173,6 +180,34 @@ func TestReleaseWorkflowGatesOnCheckLocalAndPublishesTags(t *testing.T) {
 	}
 	if !checkLocal {
 		t.Error("check job does not run make check-local")
+	}
+	pg, ok := checkJob.Services["postgres"]
+	if !ok {
+		t.Fatal("check job does not define a postgres service")
+	}
+	if !strings.HasPrefix(pg.Image, "postgres:18") {
+		t.Errorf("check job postgres image = %q, want Postgres 18", pg.Image)
+	}
+	if pg.Env["POSTGRES_DB"] != "app" {
+		t.Errorf("check job postgres POSTGRES_DB = %q, want app", pg.Env["POSTGRES_DB"])
+	}
+	if pg.Env["POSTGRES_HOST_AUTH_METHOD"] != "trust" {
+		t.Errorf("check job postgres POSTGRES_HOST_AUTH_METHOD = %q, want trust", pg.Env["POSTGRES_HOST_AUTH_METHOD"])
+	}
+	portPublished := false
+	for _, port := range pg.Ports {
+		if port == "5433:5432" {
+			portPublished = true
+		}
+	}
+	if !portPublished {
+		t.Errorf("check job postgres ports = %v, want 5433:5432", pg.Ports)
+	}
+	if !strings.Contains(pg.Options, "--health-cmd") {
+		t.Errorf("check job postgres options = %q, want a health check", pg.Options)
+	}
+	if got := checkJob.Env["JW_TEST_DATABASE_URL"]; got != "postgres://postgres@127.0.0.1:5433/app?sslmode=disable" {
+		t.Errorf("check job JW_TEST_DATABASE_URL = %q, want the postgres service DSN", got)
 	}
 
 	imageJob, ok := wf.Jobs["image"]
