@@ -540,10 +540,14 @@ func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 		if line["level"] != "debug" {
 			continue
 		}
-		if line["msg"] == "poll item handed off" && line["movie_id"] == "movieA" && line["infohash"] == hashA {
+		if line["loop"] == "poll" && line["movie_id"] == "movieA" &&
+			line["number"] == "ABC-001" && line["infohash"] == hashA &&
+			line["source"] == store.SourceJavDBMagnet && line["category"] == "jav" &&
+			line["dry_run"] == false {
 			sawHandedOffDebug = true
 		}
-		if line["msg"] == "poll item waiting for magnet" && line["movie_id"] == "movieB" {
+		if line["loop"] == "poll" && line["movie_id"] == "movieB" &&
+			line["number"] == "DEF-002" && line["dry_run"] == false {
 			sawWaitingDebug = true
 		}
 	}

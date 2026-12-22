@@ -9,6 +9,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/poll"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
@@ -41,10 +42,12 @@ func countErrorLines(lines []map[string]any) int {
 	return n
 }
 
-func countPauseErrorLines(lines []map[string]any) int {
+func countPauseErrorLines(lines []map[string]any, reason, errorCode string) int {
 	n := 0
 	for _, line := range lines {
-		if line["level"] == "error" && line["msg"] == "runtime paused by terminal dependency failure" {
+		if line["level"] == "error" && line["loop"] == "poll" &&
+			line["reason"] == reason && line["paused"] == true &&
+			line["error_code"] == errorCode {
 			n++
 		}
 	}
@@ -134,7 +137,7 @@ func TestPollListGoneAfterThreeConsecutiveReadFailures(t *testing.T) {
 		t.Errorf("jw_paused{token_invalid} = %v, want 0", got)
 	}
 	lines := fx.logLines(t)
-	if got := countPauseErrorLines(lines); got != 1 {
+	if got := countPauseErrorLines(lines, pause.ReasonListGone, appapi.CodeProtocol); got != 1 {
 		t.Fatalf("pause error logs = %d, want 1; logs=%v", got, lines)
 	}
 
@@ -148,7 +151,7 @@ func TestPollListGoneAfterThreeConsecutiveReadFailures(t *testing.T) {
 	if got := testutil.ToFloat64(fx.metrics.LoopIterations.WithLabelValues("poll", "error")); got != 3 {
 		t.Errorf("poll error iterations after paused round = %v, want 3", got)
 	}
-	if got := countPauseErrorLines(fx.logLines(t)); got != 1 {
+	if got := countPauseErrorLines(fx.logLines(t), pause.ReasonListGone, appapi.CodeProtocol); got != 1 {
 		t.Errorf("pause error logs after paused round = %d, want 1", got)
 	}
 }
