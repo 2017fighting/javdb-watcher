@@ -324,6 +324,9 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 	if code != 0 {
 		return code
 	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
 	rt := newRuntimeApp(a)
 	if err := rt.start(); err != nil {
 		a.logger.Error("metrics listener failed", "field", "http.metrics_listen", "reason", err.Error())
@@ -338,8 +341,6 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 		"dry_run", a.dryRun,
 	)
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
 	<-sigCtx.Done()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
