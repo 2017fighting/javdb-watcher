@@ -175,17 +175,18 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		if l.mteam != nil {
 			torrent, err := l.mteam.Resolve(ctx, item.Number)
 			if err != nil {
-				l.logger.Error("poll M-Team resolve failed",
+				l.logger.Debug("poll M-Team unavailable; falling back to JavDB magnet",
 					"loop", loopName,
 					"movie_id", item.MovieID,
 					"number", item.Number,
+					"error_code", mteam.Classify(err),
 					"error", err.Error(),
 				)
-				return fmt.Errorf("poll mteam resolve %s: %w", item.Number, err)
+			} else {
+				source = store.SourceMTeamTorrent
+				infohash = torrent.Infohash
+				payload = torrent.Bytes
 			}
-			source = store.SourceMTeamTorrent
-			infohash = torrent.Infohash
-			payload = torrent.Bytes
 		}
 
 		if _, err := l.store.GetVersion(ctx, infohash); err == nil {
