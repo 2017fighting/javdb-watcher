@@ -38,15 +38,23 @@ kubectl -n qbittorrent exec deploy/qbittorrent -c app -- \
 kubectl -n mdcng exec deploy/mdcng -c app -- cat /config/config.json
 ```
 
-## 陷阱 1：category `av` 的 save_path 是空串
+## 陷阱 1：落点归 qbt 的 category 管，本项目不传也不看
 
-`GET /api/v2/torrents/categories` 返回 `av -> {savePath: ""}`，而 `DefaultSavePath` 是
-`/media/downloads/completed`。也就是说**靠 category 加种会落到 `completed/` 根目录**，
-不是 mdc-ng 监控的 `completed/av/`。
+`GET /api/v2/torrents/categories`（2026-12-22）返回 `av -> {savePath: ""}`、
+`av_pack -> {savePath: ""}`，而 `Session\DefaultSavePath` 是 `/media/downloads/completed`。
+空串的 `savePath` 等于「跟默认走」，所以**光加 category 会落到 `completed/` 根目录**，
+不是 mdc-ng 监控的 `completed/av/`。历史那些 av 种子落在 `completed/av/` 里，是因为当初
+加种时**显式给了 savepath**。
 
-历史那些 av 种子落在 `completed/av/` 里，是因为当初加种时**显式给了 savepath**。
-本项目照此办：`savepath` 是配置项，默认 `/media/downloads/completed/av`，并且——
-加种请求里永远显式带它，不改 qbt 的 category 设置（那是别人的东西）。
+本项目的裁决（「config.yaml 的全貌」）：**加种只传 `category=jav`，不传 `savepath`，
+也不校验它的落点。** 代价写清：落点由一个本项目不读、不写、不检查的 qbt 设置决定，
+谁改了它、删了它，文件就落到别处，而这边看起来只是「今天没有新片」。
+
+因此这条接缝有一个**前置条件**，它是一次性的运维动作（票据「qbt 侧就位」）：
+
+```
+qbt 里存在 category `jav`，且它的 save_path = /media/downloads/completed/av
+```
 
 ## 陷阱 2：mdc-ng 不刮存量
 

@@ -81,6 +81,10 @@ _Avoid_: 完成、入库、processing（那都是 mdc-ng 的词）
 本项目与 mdc-ng 之间唯一的接触面：一条路径 `/media/downloads/completed/av`。两边没有调用、没有回调、没有共享状态。
 _Avoid_: 接口、集成、回调
 
+**落点** (Save path)：
+一次加种最终把文件放进哪个目录。它由 qbt 里那个 **category** 的 `save_path` 决定：本项目只传 category 名（`jav`）、不传路径、也不校验结果。
+_Avoid_: savepath 键（配置里没有这个键）、下载目录（那只在 oh-my-mdc 里成立）
+
 **不碰文件** (Never touches files)：
 本项目不读、不写、不移动、不硬链任何媒体文件。它唯一知道文件系统的地方，就是配置里那条 savepath。
 _Avoid_: 整理、落盘、入库
