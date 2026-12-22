@@ -81,7 +81,7 @@ func TestDeviceRegistrationFailureIsNotCached(t *testing.T) {
 	register := func(context.Context) (Device, error) {
 		calls++
 		if calls == 1 {
-			return Device{}, &TransportError{Path: "/api/v2/devices", Err: errors.New("握手被断")}
+			return Device{}, errors.New("握手被断")
 		}
 		return Device{ID: "zgderkluz0.retry", Secret: "s"}, nil
 	}
