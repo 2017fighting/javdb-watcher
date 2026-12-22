@@ -51,7 +51,7 @@ func newDryRunJavDB(t *testing.T, today string) (*httptest.Server, *atomic.Int64
 			_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"lists":[]}}`))
 		case r.URL.Path == "/api/v1/movies/tags":
 			page := r.URL.Query().Get("page")
-			if r.URL.Query().Get("filter_by") == "actor:EvkJ" {
+			if r.URL.Query().Get("filter_by") == "0:a:EvkJ" {
 				if page == "" || page == "1" {
 					fmt.Fprintf(w, `{"success":1,"action":null,"message":null,"data":{"movies":[{"id":"m-sub-skip","number":"SUB-001","release_date":%q},{"id":"m-sub-ok","number":"SUB-002","release_date":%q}]}}`, today, today)
 					return
@@ -64,7 +64,7 @@ func newDryRunJavDB(t *testing.T, today string) (*httptest.Server, *atomic.Int64
 				return
 			}
 			_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"movies":[]}}`))
-		case r.URL.Path == "/api/v1/tags":
+		case r.URL.Path == "/api/v2/tags":
 			_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"tags":[{"id":"8","name":"精選綜合"},{"id":"10","name":"4 小時以上作品"},{"id":"28","name":"單體作品"}]}}`))
 		case r.URL.Path == "/api/v4/movies/m-sub-skip":
 			fmt.Fprintf(w, `{"success":1,"action":null,"message":null,"data":{"movie":{"id":"m-sub-skip","number":"SUB-001","title":"Compilation","release_date":%q,"tags":[{"id":"8","name":"精選綜合"}]}}}`, today)

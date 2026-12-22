@@ -52,6 +52,7 @@ func run(args []string, lookupEnv func(string) (string, bool)) int {
 
 type app struct {
 	cfg     config.Config
+	dryRun  bool
 	logger  *slog.Logger
 	store   *store.Store
 	javdb   *appapi.Client
@@ -64,6 +65,7 @@ type app struct {
 func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	fs := flag.NewFlagSet("javdb-watcher", flag.ContinueOnError)
 	configPath := fs.String("config", "/etc/javdb-watcher/config.yaml", "path to config.yaml")
+	dryRun := fs.Bool("dry-run", false, "read upstream and log decisions without writing")
 	if err := fs.Parse(args); err != nil {
 		return nil, 2
 	}
@@ -96,9 +98,10 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		return nil, 1
 	}
 
-	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format)
+	logger.Info("configuration loaded", "log_level", cfg.Log.Level, "log_format", cfg.Log.Format, "dry_run", *dryRun)
 
 	metrics := obs.New()
+	metrics.SetDryRun(*dryRun)
 	paused := pause.New(metrics, logger)
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
@@ -148,6 +151,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 
 	return &app{
 		cfg:     cfg,
+		dryRun:  *dryRun,
 		logger:  logger,
 		store:   st,
 		javdb:   client,
@@ -179,6 +183,7 @@ func newRuntimeApp(a *app) *runtimeApp {
 			ListID:      a.cfg.JavDB.ListID,
 			Category:    a.cfg.QBT.Category,
 			MaxPerRound: a.cfg.Loop.MaxPerRound,
+			DryRun:      a.dryRun,
 			JavDB:       a.javdb,
 			MTeam:       a.mteam,
 			QBT:         a.qbt,
@@ -191,6 +196,7 @@ func newRuntimeApp(a *app) *runtimeApp {
 			Subscriptions: a.cfg.Subscriptions,
 			Category:      a.cfg.QBT.Category,
 			MaxPerRound:   a.cfg.Loop.MaxPerRound,
+			DryRun:        a.dryRun,
 			JavDB:         a.javdb,
 			MTeam:         a.mteam,
 			QBT:           a.qbt,
@@ -301,6 +307,7 @@ func runServe(args []string, lookupEnv func(string) (string, bool)) int {
 		"metrics_listen", rt.listener.Addr().String(),
 		"poll_interval", a.cfg.Loop.Poll.String(),
 		"subscription_interval", a.cfg.Loop.Subscription.String(),
+		"dry_run", a.dryRun,
 	)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
