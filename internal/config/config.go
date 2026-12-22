@@ -92,10 +92,11 @@ var (
 
 func Load(path string, lookupEnv func(string) (string, bool)) (Config, []ValidationError) {
 	cfg := Config{
-		QBT:  QBTConfig{Category: "jav"},
-		Loop: LoopConfig{Poll: 15 * time.Minute, Subscription: 15 * time.Minute, MaxPerRound: 10},
-		HTTP: HTTPConfig{MetricsListen: ":9108"},
-		Log:  LogConfig{Level: "info", Format: "json"},
+		QBT:   QBTConfig{Category: "jav"},
+		MTeam: MTeamConfig{Enabled: true},
+		Loop:  LoopConfig{Poll: 15 * time.Minute, Subscription: 15 * time.Minute, MaxPerRound: 10},
+		HTTP:  HTTPConfig{MetricsListen: ":9108"},
+		Log:   LogConfig{Level: "info", Format: "json"},
 	}
 	var errs []ValidationError
 
