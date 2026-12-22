@@ -36,7 +36,7 @@ func TestDeviceRegistersOnceAndCaches(t *testing.T) {
 
 // TestDeviceConcurrentFirstUseSharesOneRegistration 钉住：并发首次请求共享一次登记。
 //
-// poll、订阅与面板的「测试连接」可能同时起跑；没有这道合并，三处各自登记三台。
+// 轮询与订阅可能同时起跑；没有这道合并，两处各自登记一台。
 func TestDeviceConcurrentFirstUseSharesOneRegistration(t *testing.T) {
 	m := NewDeviceManager()
 	var calls atomic.Int32

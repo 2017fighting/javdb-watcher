@@ -3,7 +3,7 @@
 // # 来源与致谢
 //
 // 算法与实现来自开源项目 javdb_rss（MIT License）的 internal/mteam/torrent.go，
-// 经由它移植而来（规格 §2 移植清单、§5.2「infohash 本地算」）。
+// 经由它移植而来（规格 §5.2「infohash 本地算」）。
 //
 // # 为什么必须切原始切片
 //
@@ -173,7 +173,7 @@ func Infohash(data []byte) (string, error) {
 
 // announceHasCredential 报告 tracker 地址里有没有按次签发的凭据。
 //
-// 判据是 announce 或 announce-list 里含 `credential=`（规格 §5.2 记的线格式）。
+// 判据是 announce 或 announce-list 里含 `credential=`。
 // 没有凭据的私种加进去就是红种，而 qBittorrent 那边不会有任何错误回执 ——
 // 这正是本包要在加种之前拦下它的理由。
 func announceHasCredential(d decoder, data []byte) (bool, error) {
