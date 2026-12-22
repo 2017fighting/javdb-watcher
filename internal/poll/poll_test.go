@@ -904,3 +904,62 @@ func TestPollRoundTransientBackoffDoublesAndCapsAt30m(t *testing.T) {
 		fx.advance(time.Second)
 	}
 }
+
+func TestPollRoundMarksVersionFailedOnPermanentQBTReject(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusOK, "Fails.")
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round with permanent qbt reject: %v", err)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if v.State != store.StateFailed || v.LastError == "" || v.NextAttemptAt != nil {
+		t.Fatalf("permanent reject version = %+v, want failed with last_error and no next attempt", v)
+	}
+	if v.Attempts != 0 {
+		t.Errorf("permanent reject attempts = %d, want 0", v.Attempts)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Fatalf("qbt add requests = %d, want 1", got)
+	}
+	errorLogs := 0
+	for _, line := range fx.logLines(t) {
+		if line["level"] != "error" {
+			continue
+		}
+		errorLogs++
+		if line["movie_id"] != "movieA" || line["infohash"] != hashA || line["error"] == "" {
+			t.Errorf("permanent error log missing fields: %v", line)
+		}
+	}
+	if errorLogs != 1 {
+		t.Errorf("error logs = %d, want exactly 1; logs=%v", errorLogs, fx.logLines(t))
+	}
+	if got := testutil.ToFloat64(fx.metrics.AddPendingCount); got != 0 {
+		t.Errorf("add_pending_count = %v, want 0 for failed version", got)
+	}
+
+	// A failed version is never retried automatically.
+	fx.advance(time.Hour)
+	fx.qbt.setAdd(0, "Ok.")
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round after failure: %v", err)
+	}
+	if got := len(addRequests(fx)); got != 1 {
+		t.Errorf("qbt add requests after failure = %d, want 1 (no automatic retry)", got)
+	}
+	if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatal(err)
+	} else if got.State != store.StateFailed {
+		t.Errorf("failed version changed to %q", got.State)
+	}
+}
