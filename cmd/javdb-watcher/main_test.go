@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 	}
 	defer os.RemoveAll(dir)
 	binaryPath = filepath.Join(dir, "javdb-watcher")
-	cmd := exec.Command("go", "build", "-o", binaryPath, ".")
+	cmd := exec.Command("go", "build", "-tags", "testhooks", "-o", binaryPath, ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "build binary: %v\n%s", err, out)
 		os.Exit(1)
