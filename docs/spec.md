@@ -397,7 +397,7 @@ log:
 
 **F. 可观测与干跑**
 
-- F1 `/metrics` 在 9108 上可抓，12 个指标名齐全。
+- F1 `/metrics` 在 9108 上可抓，13 个指标名齐全。
 - F2 `--dry-run`：零写入——不加种、不删清单项、不写库（含 `floor_date`），`jw_dry_run=1`，逐件 info。
 - F3 `jw_add_pending_oldest_age_seconds` 在一件版本首次加种失败后开始增长，成功即归 0。
 
