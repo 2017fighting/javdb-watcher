@@ -620,8 +620,10 @@ log:
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, raw, logs := runBinary(t, writeConfig(t, tc.config), validEnv())
 			if tc.valid {
+				f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4", "a", strings.Repeat("a", 32))
+				code, raw, logs := runInProcessWithJavDB(t, srv, tc.config, validEnv())
+				requireNoViolations(t, f)
 				if code != 0 {
 					t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 				}
@@ -632,6 +634,7 @@ log:
 				}
 				return
 			}
+			code, raw, logs := runBinary(t, writeConfig(t, tc.config), validEnv())
 			if code != 1 {
 				t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 			}
@@ -647,7 +650,8 @@ log:
 
 func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 	t.Run("default json", func(t *testing.T) {
-		code, raw, logs := runBinary(t, writeConfig(t, validConfig), validEnv())
+		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+		code, raw, logs := runInProcessWithJavDB(t, srv, validConfig, validEnv())
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 		}
@@ -666,7 +670,8 @@ func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 		config := validConfig + `log:
   format: text
 `
-		code, raw, _ := runBinary(t, writeConfig(t, config), validEnv())
+		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+		code, raw, _ := runInProcessWithJavDB(t, srv, config, validEnv())
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 		}
@@ -718,7 +723,8 @@ func TestSecretsNeverAppearInLogs(t *testing.T) {
 	}
 
 	t.Run("successful startup", func(t *testing.T) {
-		code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+		_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+		code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 		}
@@ -756,19 +762,14 @@ func TestRunUnreachableExitsOneAfterBudget(t *testing.T) {
 	connectBudget = 250 * time.Millisecond
 	defer func() { connectBudget = old }()
 
-	path := writeConfig(t, validConfig)
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
 	start := time.Now()
-	code := run([]string{"-config", path}, func(key string) (string, bool) {
-		switch key {
-		case "JW_JAVDB_TOKEN":
-			return "token-secret-value", true
-		case "JW_DATABASE_URL":
-			return "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1", true
-		}
-		return "", false
+	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, map[string]string{
+		"JW_JAVDB_TOKEN":  "token-secret-value",
+		"JW_DATABASE_URL": "postgres://postgres@127.0.0.1:1/app?sslmode=disable&connect_timeout=1",
 	})
 	if code != 1 {
-		t.Fatalf("exit code = %d, want 1", code)
+		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 	}
 	if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("exit took %s, want bounded ~250ms", elapsed)
@@ -780,18 +781,10 @@ func TestRunSuccessReturnsZero(t *testing.T) {
 	connectBudget = 5 * time.Second
 	defer func() { connectBudget = old }()
 
-	path := writeConfig(t, validConfig)
-	code := run([]string{"-config", path}, func(key string) (string, bool) {
-		switch key {
-		case "JW_JAVDB_TOKEN":
-			return "token-secret-value", true
-		case "JW_DATABASE_URL":
-			return testDSN, true
-		}
-		return "", false
-	})
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, validEnv())
 	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
+		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 	}
 }
 
@@ -804,8 +797,9 @@ func TestRunMigrationFailureExitsOneWithoutRetry(t *testing.T) {
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": dsn,
 	}
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
 	start := time.Now()
-	code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
 	}
@@ -873,7 +867,8 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": proxyDSN,
 	}
-	code, raw, _ := runBinary(t, writeConfig(t, validConfig), env)
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	code, raw, _ := runInProcessWithJavDB(t, srv, validConfig, env)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
 	}
