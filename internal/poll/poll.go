@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
+	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pin"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
@@ -30,10 +31,16 @@ type JavDB interface {
 	RemoveFromList(ctx context.Context, listID, movieID string) error
 }
 
+// MTeam is the optional private-tracker surface a poll round needs.
+type MTeam interface {
+	Resolve(ctx context.Context, number string) (mteam.Torrent, error)
+}
+
 // QBT is the qBittorrent surface a poll round needs.
 type QBT interface {
 	HasTorrent(ctx context.Context, infohash string) (bool, error)
 	AddMagnet(ctx context.Context, magnetURL, category string) (alreadyExists bool, err error)
+	AddTorrent(ctx context.Context, infohash string, torrent []byte, category string) (alreadyExists bool, err error)
 }
 
 // Store is the persistence surface a poll round needs.
@@ -60,6 +67,7 @@ type Options struct {
 	Category    string
 	MaxPerRound int
 	JavDB       JavDB
+	MTeam       MTeam
 	QBT         QBT
 	Store       Store
 	Metrics     *obs.Metrics
@@ -73,6 +81,7 @@ type Loop struct {
 	category    string
 	maxPerRound int
 	javdb       JavDB
+	mteam       MTeam
 	qbt         QBT
 	store       Store
 	metrics     *obs.Metrics
@@ -87,6 +96,7 @@ func New(opts Options) *Loop {
 		category:    opts.Category,
 		maxPerRound: opts.MaxPerRound,
 		javdb:       opts.JavDB,
+		mteam:       opts.MTeam,
 		qbt:         opts.QBT,
 		store:       opts.Store,
 		metrics:     opts.Metrics,
@@ -178,22 +188,42 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			continue
 		}
 
-		if _, err := l.store.GetVersion(ctx, selected.Hash); err == nil {
+		source := store.SourceJavDBMagnet
+		infohash := selected.Hash
+		var payload []byte
+		if l.mteam != nil {
+			torrent, err := l.mteam.Resolve(ctx, item.Number)
+			if err != nil {
+				l.logger.Debug("poll M-Team unavailable; falling back to JavDB magnet",
+					"loop", loopName,
+					"movie_id", item.MovieID,
+					"number", item.Number,
+					"error_code", mteam.Classify(err),
+					"error", err.Error(),
+				)
+			} else {
+				source = store.SourceMTeamTorrent
+				infohash = torrent.Infohash
+				payload = torrent.Bytes
+			}
+		}
+
+		if _, err := l.store.GetVersion(ctx, infohash); err == nil {
 			l.logger.Debug("poll infohash already recorded",
 				"loop", loopName,
 				"movie_id", item.MovieID,
 				"number", item.Number,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 			)
 			continue
 		} else if !errors.Is(err, store.ErrNotFound) {
 			l.logger.Error("poll read version by infohash failed",
 				"loop", loopName,
 				"movie_id", item.MovieID,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 				"error", err.Error(),
 			)
-			return fmt.Errorf("poll read version %s: %w", selected.Hash, err)
+			return fmt.Errorf("poll read version %s: %w", infohash, err)
 		}
 
 		if _, _, err := l.store.CreateTaskIfAbsent(ctx, item.MovieID, item.Number, nil); err != nil {
@@ -201,9 +231,10 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			return fmt.Errorf("poll persist task %s: %w", item.MovieID, err)
 		}
 		version, err := l.store.CreateVersion(ctx, store.Version{
-			Infohash:  selected.Hash,
+			Infohash:  infohash,
 			MovieID:   item.MovieID,
-			Source:    store.SourceJavDBMagnet,
+			Source:    source,
+			Payload:   payload,
 			CreatedAt: l.nowFn(),
 			UpdatedAt: l.nowFn(),
 		})
@@ -211,10 +242,10 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			l.logger.Error("poll persist pending version failed",
 				"loop", loopName,
 				"movie_id", item.MovieID,
-				"infohash", selected.Hash,
+				"infohash", infohash,
 				"error", err.Error(),
 			)
-			return fmt.Errorf("poll persist version %s: %w", selected.Hash, err)
+			return fmt.Errorf("poll persist version %s: %w", infohash, err)
 		}
 		l.logger.Debug("poll version persisted pending",
 			"loop", loopName,
@@ -302,7 +333,7 @@ func (l *Loop) retryDueVersions(ctx context.Context, handedOff *int) error {
 }
 
 func (l *Loop) handoffVersion(ctx context.Context, v store.Version, number string) (bool, error) {
-	alreadyExists, err := l.ensureAdded(ctx, v.Infohash, number)
+	alreadyExists, err := l.ensureAdded(ctx, v.Infohash, number, v.Source, v.Payload)
 	if err != nil {
 		l.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
 		if rerr := l.recordAddFailure(ctx, v, number, err); rerr != nil {
@@ -493,7 +524,7 @@ func (l *Loop) refreshRemovalBacklog(ctx context.Context) {
 	l.metrics.ListRemovalsPending.Set(float64(removals))
 }
 
-func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, error) {
+func (l *Loop) ensureAdded(ctx context.Context, infohash, number, source string, payload []byte) (bool, error) {
 	exists, err := l.qbt.HasTorrent(ctx, infohash)
 	if err != nil {
 		return false, err
@@ -502,7 +533,12 @@ func (l *Loop) ensureAdded(ctx context.Context, infohash, number string) (bool, 
 	if exists {
 		return true, nil
 	}
-	already, err := l.qbt.AddMagnet(ctx, appapi.MagnetLink(infohash, number), l.category)
+	var already bool
+	if source == store.SourceMTeamTorrent {
+		already, err = l.qbt.AddTorrent(ctx, infohash, payload, l.category)
+	} else {
+		already, err = l.qbt.AddMagnet(ctx, appapi.MagnetLink(infohash, number), l.category)
+	}
 	if err != nil {
 		return false, err
 	}
