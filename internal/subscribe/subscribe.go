@@ -4,6 +4,7 @@ package subscribe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/config"
+	"github.com/2017fighting/javdb-watcher/internal/enqueue"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/store"
@@ -81,6 +83,7 @@ type Loop struct {
 	metrics       *obs.Metrics
 	logger        *slog.Logger
 	nowFn         func() time.Time
+	enqueuer      *enqueue.Enqueuer
 }
 
 // New constructs a subscription loop.
@@ -106,6 +109,17 @@ func New(opts Options) *Loop {
 	if l.nowFn == nil {
 		l.nowFn = time.Now
 	}
+	l.enqueuer = enqueue.New(enqueue.Options{
+		Loop:               loopName,
+		ListRemovalPending: false,
+		Category:           l.category,
+		JavDB:              l.javdb,
+		MTeam:              l.mteam,
+		QBT:                l.qbt,
+		Store:              l.store,
+		Metrics:            l.metrics,
+		Logger:             l.logger,
+	})
 	return l
 }
 
@@ -131,6 +145,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	}
 
 	seen := 0
+	handedOff := 0
+	waitingForMagnet := 0
+	processed := map[string]bool{}
 	for _, sub := range subs {
 		if !sub.Enabled {
 			continue
@@ -150,17 +167,84 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 				return fmt.Errorf("subscription read works %s page %d: %w", sub.ActressActorID, page, err)
 			}
 			l.metrics.RecordUpstream("javdb", "ok")
-			seen += len(works)
+			for _, work := range works {
+				seen++
+				if workBeforeFloor(work.ReleaseDate, sub.FloorDate) {
+					l.logger.Debug("subscription work before floor",
+						"loop", loopName,
+						"movie_id", work.MovieID,
+						"number", work.Number,
+						"release_date", dateKey(work.ReleaseDate),
+						"floor_date", dateKey(sub.FloorDate),
+					)
+					continue
+				}
+				if processed[work.MovieID] {
+					continue
+				}
+				processed[work.MovieID] = true
+
+				if l.hasRecord(ctx, work.MovieID) {
+					l.logger.Debug("subscription work already recorded",
+						"loop", loopName,
+						"movie_id", work.MovieID,
+						"number", work.Number,
+					)
+					continue
+				}
+
+				outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+					MovieID:        work.MovieID,
+					Number:         work.Number,
+					SubscriptionID: &sub.ID,
+				})
+				if err != nil {
+					return err
+				}
+				switch outcome {
+				case enqueue.OutcomeHandedOff:
+					handedOff++
+				case enqueue.OutcomeWaitingForMagnet:
+					waitingForMagnet++
+				}
+			}
 		}
 	}
 
 	l.logger.Info("subscription round summary",
 		"loop", loopName,
 		"seen", seen,
-		"handed_off", 0,
-		"waiting_for_magnet", 0,
+		"handed_off", handedOff,
+		"waiting_for_magnet", waitingForMagnet,
 	)
 	return nil
+}
+
+func (l *Loop) hasRecord(ctx context.Context, movieID string) bool {
+	if _, err := l.store.GetTask(ctx, movieID); err == nil {
+		return true
+	} else if !errors.Is(err, store.ErrNotFound) {
+		l.logger.Warn("subscription task check failed", "loop", loopName, "movie_id", movieID, "error", err.Error())
+		return true
+	}
+	if _, err := l.store.VersionByMovieID(ctx, movieID); err == nil {
+		return true
+	} else if !errors.Is(err, store.ErrNotFound) {
+		l.logger.Warn("subscription version check failed", "loop", loopName, "movie_id", movieID, "error", err.Error())
+		return true
+	}
+	return false
+}
+
+func workBeforeFloor(releaseDate, floorDate time.Time) bool {
+	if releaseDate.IsZero() {
+		return true
+	}
+	return dateKey(releaseDate) < dateKey(floorDate)
+}
+
+func dateKey(t time.Time) string {
+	return t.Format("2006-01-02")
 }
 
 func (l *Loop) syncSubscriptions(ctx context.Context) error {
