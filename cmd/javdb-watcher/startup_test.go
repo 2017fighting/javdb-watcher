@@ -179,15 +179,47 @@ func parseLogLines(raw string) []map[string]any {
 	return logs
 }
 
+type recordedLogin struct {
+	mu   sync.Mutex
+	form url.Values
+}
+
+func newFakeQBTLoginOK(t *testing.T) (*recordedLogin, *httptest.Server) {
+	t.Helper()
+	rec := &recordedLogin{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/auth/login" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseForm()
+		rec.mu.Lock()
+		rec.form = r.PostForm
+		rec.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "SID", Value: "startup-session"})
+		_, _ = w.Write([]byte("Ok."))
+	}))
+	t.Cleanup(srv.Close)
+	return rec, srv
+}
+
 func runInProcessWithJavDB(t *testing.T, srv *httptest.Server, config string, env map[string]string) (int, string, []map[string]any) {
 	t.Helper()
-	oldHost, oldOut := javdbHost, logOutput
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	return runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
+}
+
+func runInProcessWithJavDBAndQBT(t *testing.T, srv *httptest.Server, qbtURL, config string, env map[string]string) (int, string, []map[string]any) {
+	t.Helper()
+	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
 	javdbHost = srv.URL
+	qbtURLOverride = qbtURL
 	var buf bytes.Buffer
 	logOutput = &buf
 	t.Cleanup(func() {
 		javdbHost = oldHost
 		logOutput = oldOut
+		qbtURLOverride = oldQBT
 	})
 	code := run([]string{"-config", writeConfig(t, config)}, func(key string) (string, bool) {
 		v, ok := env[key]
@@ -375,5 +407,52 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 	}
 	if got := requests[1].header.Get("accept-language"); got != "zh-CN" {
 		t.Errorf("accept-language = %q, want zh-CN", got)
+	}
+}
+
+func TestStartupQBTLoginFailureExitsOne(t *testing.T) {
+	f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	qbtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/auth/login" {
+			_, _ = w.Write([]byte("Fails."))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(qbtSrv.Close)
+
+	code, raw, logs := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, validConfig, validEnv())
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; output:\n%s", code, raw)
+	}
+	if !hasErrorLog(logs, "qbt", "") {
+		t.Errorf("missing qbt login error log; output:\n%s", raw)
+	}
+	if got := int(logs[len(logs)-1]["invalid"].(float64)); got != 1 {
+		t.Errorf("summary invalid = %d, want 1; output:\n%s", got, raw)
+	}
+	requireNoViolations(t, f)
+}
+
+func TestStartupQBTLoginUsesConfiguredCredentials(t *testing.T) {
+	_, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	rec, qbtSrv := newFakeQBTLoginOK(t)
+
+	config := strings.Replace(validConfig, "qbt:\n  url: http://qbittorrent.example:8082\n",
+		"qbt:\n  url: http://qbittorrent.example:8082\n  username: admin\n", 1)
+	env := validEnv()
+	env["JW_QBT_PASSWORD"] = "qbt-secret-value"
+	code, raw, _ := runInProcessWithJavDBAndQBT(t, srv, qbtSrv.URL, config, env)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; output:\n%s", code, raw)
+	}
+	rec.mu.Lock()
+	form := rec.form
+	rec.mu.Unlock()
+	if form.Get("username") != "admin" || form.Get("password") != "qbt-secret-value" {
+		t.Fatalf("login form = %v, want configured username and password", form)
+	}
+	if strings.Contains(raw, "qbt-secret-value") {
+		t.Errorf("qbt password leaked into logs:\n%s", raw)
 	}
 }
