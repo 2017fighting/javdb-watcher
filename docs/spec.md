@@ -293,6 +293,7 @@ log:
 
 | 指标 | 类型 | 标签 |
 |---|---|---|
+| `jw_mteam_configured` | gauge 0/1 | — | M-Team 是否配了 key 且启用；未配时一条 warn（#3） |
 | `jw_loop_last_success_timestamp_seconds` | gauge | `loop∈{poll,subscription}` |
 | `jw_loop_iterations_total` | counter | `loop`, `result∈{ok,error}` |
 | `jw_paused` | gauge 0/1 | `reason∈{token_invalid,list_gone}` |
