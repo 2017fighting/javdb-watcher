@@ -77,6 +77,7 @@ type Options struct {
 	Loop               string
 	ListRemovalPending bool
 	Category           string
+	DryRun             bool
 	JavDB              JavDB
 	MTeam              MTeam
 	QBT                QBT
@@ -93,6 +94,7 @@ type Enqueuer struct {
 	loop               string
 	listRemovalPending bool
 	category           string
+	dryRun             bool
 	javdb              JavDB
 	mteam              MTeam
 	qbt                QBT
@@ -109,6 +111,7 @@ func New(opts Options) *Enqueuer {
 		loop:               opts.Loop,
 		listRemovalPending: opts.ListRemovalPending,
 		category:           opts.Category,
+		dryRun:             opts.DryRun,
 		javdb:              opts.JavDB,
 		mteam:              opts.MTeam,
 		qbt:                opts.QBT,
@@ -133,16 +136,24 @@ func New(opts Options) *Enqueuer {
 	return e
 }
 
+func (e *Enqueuer) itemLevel() slog.Level {
+	if e.dryRun {
+		return slog.LevelInfo
+	}
+	return slog.LevelDebug
+}
+
 // Enqueue runs the shared path for one candidate work.
 func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 	if e.pause.Paused() {
 		return OutcomeSkipped, nil
 	}
 	if _, err := e.store.VersionByMovieID(ctx, c.MovieID); err == nil {
-		e.logger.Debug(e.loop+" item already has a version",
+		e.logger.Log(ctx, e.itemLevel(), e.loop+" item already has a version",
 			"loop", e.loop,
 			"movie_id", c.MovieID,
 			"number", c.Number,
+			"dry_run", e.dryRun,
 		)
 		return OutcomeSkipped, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -171,10 +182,11 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 
 	selected, ok := selectMagnet(magnets)
 	if !ok {
-		e.logger.Debug(e.loop+" item waiting for magnet",
+		e.logger.Log(ctx, e.itemLevel(), e.loop+" item waiting for magnet",
 			"loop", e.loop,
 			"movie_id", c.MovieID,
 			"number", c.Number,
+			"dry_run", e.dryRun,
 		)
 		return OutcomeWaitingForMagnet, nil
 	}
@@ -185,12 +197,13 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 	if e.mteam != nil && !e.pause.Paused() {
 		torrent, err := e.mteam.Resolve(ctx, c.Number)
 		if err != nil {
-			e.logger.Debug(e.loop+" M-Team unavailable; falling back to JavDB magnet",
+			e.logger.Log(ctx, e.itemLevel(), e.loop+" M-Team unavailable; falling back to JavDB magnet",
 				"loop", e.loop,
 				"movie_id", c.MovieID,
 				"number", c.Number,
 				"error_code", mteam.Classify(err),
 				"error", err.Error(),
+				"dry_run", e.dryRun,
 			)
 		} else {
 			source = store.SourceMTeamTorrent
@@ -200,11 +213,12 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 	}
 
 	if _, err := e.store.GetVersion(ctx, infohash); err == nil {
-		e.logger.Debug(e.loop+" infohash already recorded",
+		e.logger.Log(ctx, e.itemLevel(), e.loop+" infohash already recorded",
 			"loop", e.loop,
 			"movie_id", c.MovieID,
 			"number", c.Number,
 			"infohash", infohash,
+			"dry_run", e.dryRun,
 		)
 		return OutcomeSkipped, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -215,6 +229,19 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 			"error", err.Error(),
 		)
 		return OutcomeSkipped, fmt.Errorf("%s read version %s: %w", e.loop, infohash, err)
+	}
+
+	if e.dryRun {
+		e.logger.Info(e.loop+" dry-run would hand off item",
+			"loop", e.loop,
+			"movie_id", c.MovieID,
+			"number", c.Number,
+			"infohash", infohash,
+			"source", source,
+			"category", e.category,
+			"dry_run", true,
+		)
+		return OutcomeHandedOff, nil
 	}
 
 	if _, _, err := e.store.CreateTaskIfAbsent(ctx, c.MovieID, c.Number, c.SubscriptionID); err != nil {
@@ -315,11 +342,39 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 			e.metrics.RecordUpstream("javdb", "ok")
 			if !hasMagnetHash(magnets, v.Infohash) {
 				reason := fmt.Sprintf("magnet %s no longer present upstream", v.Infohash)
+				if e.dryRun {
+					e.logger.Info(e.loop+" dry-run would mark version failed",
+						"loop", e.loop,
+						"movie_id", v.MovieID,
+						"number", task.Number,
+						"infohash", v.Infohash,
+						"source", v.Source,
+						"category", e.category,
+						"attempt", v.Attempts+1,
+						"error", reason,
+						"dry_run", true,
+					)
+					continue
+				}
 				if err := e.markVersionFailed(ctx, v, task.Number, reason); err != nil {
 					return handedOff, err
 				}
 				continue
 			}
+		}
+		if e.dryRun {
+			e.logger.Info(e.loop+" dry-run would retry handoff",
+				"loop", e.loop,
+				"movie_id", v.MovieID,
+				"number", task.Number,
+				"infohash", v.Infohash,
+				"source", v.Source,
+				"category", e.category,
+				"attempt", v.Attempts+1,
+				"dry_run", true,
+			)
+			handedOff++
+			continue
 		}
 		handed, err := e.handoffVersion(ctx, v, task.Number)
 		if err != nil {

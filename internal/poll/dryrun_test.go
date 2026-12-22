@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
@@ -47,17 +50,17 @@ func parseJSONLogs(t *testing.T, buf *bytes.Buffer) []map[string]any {
 	return out
 }
 
-func countTableRows(t *testing.T, st *store.Store, table string) int {
+func countTableRows(t *testing.T, admin *pgxpool.Pool, schema, table string) int {
 	t.Helper()
 	var n int
-	if err := st.Pool().QueryRow(context.Background(), "SELECT count(*) FROM "+table).Scan(&n); err != nil {
-		t.Fatalf("count %s: %v", table, err)
+	if err := admin.QueryRow(context.Background(), fmt.Sprintf(`SELECT count(*) FROM "%s".%s`, schema, table)).Scan(&n); err != nil {
+		t.Fatalf("count %s.%s: %v", schema, table, err)
 	}
 	return n
 }
 
 func TestPollRoundDryRunZeroWritesAndInfoLogs(t *testing.T) {
-	st, _, _ := storetest.New(t)
+	st, admin, schema := storetest.New(t)
 	javdb := newFakeJavDB(t)
 	qbt := newFakeQBT(t, "admin", "qbt-pass")
 	api := &appapi.Client{
@@ -127,7 +130,7 @@ func TestPollRoundDryRunZeroWritesAndInfoLogs(t *testing.T) {
 
 	// Zero business rows written to Postgres.
 	for _, table := range []string{"task", "version", "subscription", "subscription_skip"} {
-		if n := countTableRows(t, st, table); n != 0 {
+		if n := countTableRows(t, admin, schema, table); n != 0 {
 			t.Errorf("table %s has %d rows after dry-run, want 0", table, n)
 		}
 	}
@@ -185,11 +188,11 @@ func TestPollRoundDryRunDoesNotMutateExistingRemovalsOrRetries(t *testing.T) {
 
 	remHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	retryHash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	seedVersion(t, st, "m-rem", "REM-001", remHash, store.VersionStateHandedOff)
+	seedVersion(t, st, "m-rem", "REM-001", remHash, store.StateHandedOff)
 	if _, err := st.UpdateVersionHandedOff(context.Background(), remHash, true); err != nil {
 		t.Fatalf("set list_removal_pending: %v", err)
 	}
-	seedVersion(t, st, "m-retry", "RET-001", retryHash, store.VersionStatePending)
+	seedVersion(t, st, "m-retry", "RET-001", retryHash, store.StatePending)
 	javdb.setItems(nil)
 	javdb.setMagnets("m-retry", validMagnet(retryHash, true, true, 1024, "2026-12-22"))
 
@@ -234,7 +237,7 @@ func TestPollRoundDryRunDoesNotMutateExistingRemovalsOrRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetVersion retryHash: %v", err)
 	}
-	if retryV.State != store.VersionStatePending || retryV.Attempts != 0 {
+	if retryV.State != store.StatePending || retryV.Attempts != 0 {
 		t.Errorf("m-retry state=%s attempts=%d, want pending/0 (unchanged)", retryV.State, retryV.Attempts)
 	}
 
