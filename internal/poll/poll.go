@@ -53,6 +53,7 @@ type Options struct {
 	ListID      string
 	Category    string
 	MaxPerRound int
+	DryRun      bool
 	JavDB       JavDB
 	MTeam       MTeam
 	QBT         QBT
@@ -68,6 +69,7 @@ type Loop struct {
 	listID      string
 	category    string
 	maxPerRound int
+	dryRun      bool
 	javdb       JavDB
 	mteam       MTeam
 	qbt         QBT
@@ -86,6 +88,7 @@ func New(opts Options) *Loop {
 		listID:      opts.ListID,
 		category:    opts.Category,
 		maxPerRound: opts.MaxPerRound,
+		dryRun:      opts.DryRun,
 		javdb:       opts.JavDB,
 		mteam:       opts.MTeam,
 		qbt:         opts.QBT,
@@ -111,6 +114,7 @@ func New(opts Options) *Loop {
 		Loop:               loopName,
 		ListRemovalPending: true,
 		Category:           l.category,
+		DryRun:             l.dryRun,
 		JavDB:              l.javdb,
 		MTeam:              l.mteam,
 		QBT:                l.qbt,
@@ -210,6 +214,7 @@ func (l *Loop) round(ctx context.Context) error {
 		"seen", seen,
 		"handed_off", handedOff,
 		"waiting_for_magnet", waitingForMagnet,
+		"dry_run", l.dryRun,
 	)
 	return nil
 }
@@ -242,6 +247,15 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 	for _, v := range versions {
 		if l.pause.Paused() {
 			return nil
+		}
+		if l.dryRun {
+			l.logger.Info("poll dry-run would remove list item",
+				"loop", loopName,
+				"movie_id", v.MovieID,
+				"infohash", v.Infohash,
+				"dry_run", true,
+			)
+			continue
 		}
 		if err := l.javdb.RemoveFromList(ctx, l.listID, v.MovieID); err != nil {
 			l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
