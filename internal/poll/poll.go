@@ -18,6 +18,9 @@ import (
 
 const (
 	loopName = "poll"
+
+	retryBaseDelay = time.Minute
+	retryMaxDelay  = 30 * time.Minute
 )
 
 // JavDB is the upstream surface a poll round needs.
@@ -304,8 +307,26 @@ func (l *Loop) handoffVersion(ctx context.Context, v store.Version, number strin
 	return true, nil
 }
 
+func retryBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := retryBaseDelay
+	for i := 1; i < attempt; i++ {
+		if delay >= retryMaxDelay/2 {
+			return retryMaxDelay
+		}
+		delay *= 2
+	}
+	if delay > retryMaxDelay {
+		return retryMaxDelay
+	}
+	return delay
+}
+
 func (l *Loop) recordAddFailure(ctx context.Context, v store.Version, number string, err error) error {
-	nextAttemptAt := l.nowFn().Add(time.Minute)
+	attempt := v.Attempts + 1
+	nextAttemptAt := l.nowFn().Add(retryBackoff(attempt))
 	updated, uerr := l.store.RecordVersionTransientError(ctx, v.Infohash, err.Error(), nextAttemptAt)
 	if uerr != nil {
 		l.logger.Error("poll record version transient failure failed",
