@@ -960,7 +960,8 @@ func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 		raw, logs := runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, validEnv())
 		found := false
 		for _, log := range logs {
-			if log["msg"] == "configuration loaded" && log["log_format"] == "json" {
+			if log["level"] == "info" && log["log_level"] == "info" &&
+				log["log_format"] == "json" && log["dry_run"] == false {
 				found = true
 			}
 		}

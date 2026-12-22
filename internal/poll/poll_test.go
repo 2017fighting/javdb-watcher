@@ -3,6 +3,9 @@ package poll_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -168,6 +171,26 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("content-type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func verifyV2Signature(t *testing.T, req recorded, deviceID, secret string) {
+	t.Helper()
+	digest := sha256.Sum256([]byte(req.body))
+	msg := strings.Join([]string{
+		appapi.SignatureVersion,
+		req.method,
+		req.path,
+		req.query,
+		hex.EncodeToString(digest[:]),
+		req.header.Get("x-jd-ts"),
+		req.header.Get("x-jd-nonce"),
+		deviceID,
+	}, "\n")
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(msg))
+	if got, want := req.header.Get("x-jd-sign"), hex.EncodeToString(mac.Sum(nil)); got != want {
+		t.Errorf("x-jd-sign = %q, want %q", got, want)
+	}
 }
 
 type fakeQBT struct {
@@ -540,10 +563,14 @@ func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 		if line["level"] != "debug" {
 			continue
 		}
-		if line["msg"] == "poll item handed off" && line["movie_id"] == "movieA" && line["infohash"] == hashA {
+		if line["loop"] == "poll" && line["movie_id"] == "movieA" &&
+			line["number"] == "ABC-001" && line["infohash"] == hashA &&
+			line["source"] == store.SourceJavDBMagnet && line["category"] == "jav" &&
+			line["dry_run"] == false {
 			sawHandedOffDebug = true
 		}
-		if line["msg"] == "poll item waiting for magnet" && line["movie_id"] == "movieB" {
+		if line["loop"] == "poll" && line["movie_id"] == "movieB" &&
+			line["number"] == "DEF-002" && line["dry_run"] == false {
 			sawWaitingDebug = true
 		}
 	}
@@ -768,7 +795,7 @@ func TestPollRoundBudgetCapsHandoffsAtMaxPerRound(t *testing.T) {
 	}
 }
 
-func TestPollRoundInvalidCandidatesCreateNoRows(t *testing.T) {
+func TestPollRoundInvalidMagnetCandidatesCreateNoRows(t *testing.T) {
 	fx := newFixture(t, 10)
 	fx.javdb.setItems([]map[string]string{
 		{"id": "movieBad", "number": "BAD-001"},
@@ -782,7 +809,7 @@ func TestPollRoundInvalidCandidatesCreateNoRows(t *testing.T) {
 		t.Fatalf("Round: %v", err)
 	}
 	if tasks, versions := countRows(t, fx.store); len(tasks) != 0 || versions != 0 {
-		t.Errorf("invalid candidates created rows: tasks=%v versions=%d", tasks, versions)
+		t.Errorf("invalid magnet candidates created rows: tasks=%v versions=%d", tasks, versions)
 	}
 	if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 1 {
 		t.Errorf("waiting_for_magnet = %v, want 1", got)
@@ -1413,6 +1440,31 @@ func TestListRemovalNameStaysConstantRemoveAgainstItemContent(t *testing.T) {
 	if got := removals[0].form.Get("movie_id"); got != evilMovieID {
 		t.Errorf("form movie_id = %q, want %q", got, evilMovieID)
 	}
+	req := removals[0]
+	if req.query != "" {
+		t.Errorf("POST query = %q, want empty (public params live in the body)", req.query)
+	}
+	if got := req.header.Get("content-type"); got != "application/x-www-form-urlencoded" {
+		t.Errorf("content-type = %q, want form encoding", got)
+	}
+	if got := req.header.Get("authorization"); got != "Bearer "+testToken {
+		t.Errorf("authorization = %q, want Bearer token", got)
+	}
+	if got := req.header.Get("x-jd-device"); got != "fake-device" {
+		t.Errorf("x-jd-device = %q, want fake-device", got)
+	}
+	if got := req.header.Get("x-jd-key"); got != "" {
+		t.Errorf("business POST carried x-jd-key = %q", got)
+	}
+	for _, key := range []string{
+		"app_channel", "app_version", "app_version_number", "platform",
+		"system_version", "device_model", "device_name", "device_uuid",
+	} {
+		if req.form.Get(key) == "" {
+			t.Errorf("POST form missing public param %q", key)
+		}
+	}
+	verifyV2Signature(t, req, "fake-device", "fake-secret")
 }
 
 func TestSubscriptionHandedOffVersionDoesNotProduceRemovalPending(t *testing.T) {

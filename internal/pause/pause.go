@@ -74,10 +74,10 @@ func (c *Controller) Done() <-chan struct{} {
 	return c.done
 }
 
-// Trigger records a terminal pause. It returns true only for the call that
-// actually entered the paused state; later calls are ignored so the error is
-// logged once and the original reason is preserved.
-func (c *Controller) Trigger(reason string, err error) bool {
+// Trigger records a terminal pause from the named loop. It returns true only
+// for the call that actually entered the paused state; later calls are ignored
+// so the error is logged once and the original reason is preserved.
+func (c *Controller) Trigger(loop, reason string, err error) bool {
 	if c == nil {
 		return false
 	}
@@ -91,7 +91,7 @@ func (c *Controller) Trigger(reason string, err error) bool {
 	c.mu.Unlock()
 
 	c.metrics.SetPaused(reason, true)
-	attrs := []any{"reason", reason, "paused", true}
+	attrs := []any{"loop", loop, "reason", reason, "paused", true}
 	if err != nil {
 		attrs = append(attrs, "error", err.Error(), "error_code", appapi.Classify(err))
 	}

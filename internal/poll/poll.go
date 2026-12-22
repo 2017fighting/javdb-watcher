@@ -10,6 +10,7 @@ import (
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/enqueue"
+	"github.com/2017fighting/javdb-watcher/internal/loopops"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/store"
@@ -142,7 +143,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
 			if appapi.IsAuthError(err) {
-				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
 			}
 			return
 		}
@@ -163,14 +164,14 @@ func (l *Loop) round(ctx context.Context) error {
 
 	items, err := l.javdb.AllListItems(ctx, l.listID)
 	if err != nil {
-		l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+		loopops.RecordUpstreamError(l.metrics, "javdb", appapi.IsPermanent(err))
 		if appapi.IsAuthError(err) {
 			return fmt.Errorf("poll read list: %w", err)
 		}
 		l.listErrors++
 		if l.listErrors >= 3 {
 			pauseErr := fmt.Errorf("poll read list failed 3 consecutive rounds: %w", err)
-			l.pause.Trigger(pause.ReasonListGone, pauseErr)
+			l.pause.Trigger(loopName, pause.ReasonListGone, pauseErr)
 			return pauseErr
 		}
 		l.logger.Error("poll read list failed", "loop", loopName, "error_code", appapi.Classify(err), "error", err.Error(), "consecutive_failures", l.listErrors)
@@ -192,7 +193,7 @@ func (l *Loop) round(ctx context.Context) error {
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
 		}
-		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Todo{
 			MovieID: item.MovieID,
 			Number:  item.Number,
 		})
@@ -208,7 +209,7 @@ func (l *Loop) round(ctx context.Context) error {
 	}
 
 	l.metrics.SetListWaiting(waitingForMagnet)
-	l.refreshBacklog(ctx)
+	loopops.RefreshBacklog(ctx, l.store, l.metrics, l.logger, loopName, l.nowFn)
 	l.logger.Info("poll round summary",
 		"loop", loopName,
 		"seen", seen,
@@ -258,11 +259,11 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 			continue
 		}
 		if err := l.javdb.RemoveFromList(ctx, l.listID, v.MovieID); err != nil {
-			l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+			loopops.RecordUpstreamError(l.metrics, "javdb", appapi.IsPermanent(err))
 			if appapi.IsAuthError(err) {
 				return fmt.Errorf("poll remove list item %s: %w", v.MovieID, err)
 			}
-			next := l.nowFn().Add(removalBackoff(v.Attempts))
+			next := l.nowFn().Add(loopops.Backoff(v.Attempts + 1))
 			if _, recErr := l.store.RecordListRemovalFailure(ctx, v.Infohash, err.Error(), next); recErr != nil {
 				l.logger.Error("poll record list removal failure failed",
 					"loop", loopName,
@@ -301,21 +302,6 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 	return nil
 }
 
-// removalBackoff starts at 1m and doubles up to 30m for each prior failure.
-func removalBackoff(attempts int) time.Duration {
-	if attempts < 0 {
-		attempts = 0
-	}
-	delay := time.Minute
-	for i := 0; i < attempts && delay < 30*time.Minute; i++ {
-		delay *= 2
-	}
-	if delay > 30*time.Minute {
-		delay = 30 * time.Minute
-	}
-	return delay
-}
-
 func (l *Loop) refreshRemovalBacklog(ctx context.Context) {
 	removals, err := l.store.CountListRemovalsPending(ctx)
 	if err != nil {
@@ -323,33 +309,4 @@ func (l *Loop) refreshRemovalBacklog(ctx context.Context) {
 		return
 	}
 	l.metrics.ListRemovalsPending.Set(float64(removals))
-}
-
-func (l *Loop) recordUpstreamError(upstream string, err error, permanent bool) {
-	if permanent {
-		l.metrics.RecordUpstream(upstream, "permanent")
-		return
-	}
-	l.metrics.RecordUpstream(upstream, "transient")
-}
-
-func (l *Loop) refreshBacklog(ctx context.Context) {
-	pending, oldest, err := l.store.PendingVersionStats(ctx)
-	if err != nil {
-		l.logger.Warn("poll pending stats failed", "loop", loopName, "error", err.Error())
-		return
-	}
-	age := time.Duration(0)
-	if oldest != nil {
-		age = l.nowFn().Sub(*oldest)
-		if age < 0 {
-			age = 0
-		}
-	}
-	removals, err := l.store.CountListRemovalsPending(ctx)
-	if err != nil {
-		l.logger.Warn("poll removal backlog failed", "loop", loopName, "error", err.Error())
-		return
-	}
-	l.metrics.SetBacklog(pending, age, removals)
 }

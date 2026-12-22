@@ -175,7 +175,13 @@ http:
 	}
 
 	requestsAtPause := javdb.total()
-	time.Sleep(50 * time.Millisecond)
+	metricsAfterPause := scrapeMetrics(t, addr)
+	if !strings.Contains(metricsAfterPause, `jw_paused{reason="token_invalid"} 1`) {
+		t.Errorf("jw_paused{token_invalid} no longer 1 after pause:\n%s", metricsAfterPause)
+	}
+	if !strings.Contains(metricsAfterPause, `jw_loop_iterations_total{loop="poll",result="ok"} 0`) {
+		t.Errorf("poll ok iterations changed after pause:\n%s", metricsAfterPause)
+	}
 	if got := javdb.total(); got != requestsAtPause {
 		t.Errorf("javdb requests after pause = %d, want %d (no upstream requests)", got, requestsAtPause)
 	}
@@ -206,10 +212,11 @@ http:
 	restartLogs := parseLogLines(p2.out.String())
 	var sawListCheck, sawQBT bool
 	for _, line := range restartLogs {
-		if line["msg"] == "JavDB startup check passed" {
+		if line["level"] == "info" && line["list_id"] == "k4EVE4" &&
+			line["list_count"] == float64(1) && line["dry_run"] == false {
 			sawListCheck = true
 		}
-		if line["msg"] == "qBittorrent login verified" {
+		if line["level"] == "info" && line["field"] == "qbt" && line["dry_run"] == false {
 			sawQBT = true
 		}
 	}

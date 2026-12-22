@@ -2,6 +2,7 @@ package subscribe_test
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -28,6 +29,13 @@ func detailMovie(id, number, title, release string, tags map[string]string) map[
 func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	ctx := context.Background()
 	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx.javdb.vocab = []map[string]any{
+		{"category": "類別", "category_id": "category", "tags": []map[string]any{
+			{"id": "8", "name": "精選綜合"},
+			{"id": "10", "name": "4 小時以上作品"},
+			{"id": "28", "name": "單體作品"},
+		}},
+	}
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "compMovie", "number": "CMP-001", "release_date": "2026-12-22"},
 		{"id": "longMovie", "number": "LNG-001", "release_date": "2026-12-22"},
@@ -112,10 +120,27 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	if got := fx.vocabCalls(); got != 1 {
 		t.Errorf("vocabulary requests = %d, want 1", got)
 	}
+	for _, req := range fx.javdbRequests() {
+		q, _ := url.ParseQuery(req.query)
+		switch {
+		case req.path == "/api/v2/tags":
+			if q.Get("type") != "0" {
+				t.Errorf("tag vocabulary type = %q, want 0", q.Get("type"))
+			}
+		case req.path == "/api/v1/movies/tags" && strings.HasPrefix(q.Get("filter_by"), "0:a:"):
+			if q.Get("sort_by") != "release" || q.Get("order_by") != "desc" {
+				t.Errorf("actress works query = %q, want sort_by=release&order_by=desc", req.query)
+			}
+		case strings.HasPrefix(req.path, "/api/v4/movies/"):
+			if q.Get("from_rankings") != "false" {
+				t.Errorf("detail query = %q, want from_rankings=false", req.query)
+			}
+		}
+	}
 
 	summaryFound := false
 	for _, line := range fx.logLines(t) {
-		if line["level"] == "info" && line["msg"] == "subscription round summary" {
+		if line["level"] == "info" && line["loop"] == "subscription" && line["dry_run"] == false {
 			summaryFound = true
 			if line["seen"] != float64(3) || line["handed_off"] != float64(1) || line["skipped"] != float64(2) {
 				t.Errorf("summary fields = %v", line)

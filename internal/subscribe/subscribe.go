@@ -13,6 +13,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/config"
 	"github.com/2017fighting/javdb-watcher/internal/enqueue"
+	"github.com/2017fighting/javdb-watcher/internal/loopops"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pause"
@@ -165,7 +166,7 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
 			if appapi.IsAuthError(err) {
-				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+				l.pause.Trigger(loopName, pause.ReasonTokenInvalid, err)
 			}
 			return
 		}
@@ -213,7 +214,7 @@ func (l *Loop) round(ctx context.Context) error {
 			}
 			works, err := l.javdb.ActressWorks(ctx, sub.ActressActorID, page)
 			if err != nil {
-				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				loopops.RecordUpstreamError(l.metrics, "javdb", appapi.IsPermanent(err))
 				if !appapi.IsAuthError(err) {
 					l.logger.Error("subscription read works failed",
 						"loop", loopName,
@@ -304,7 +305,7 @@ func (l *Loop) round(ctx context.Context) error {
 			detailAttempts++
 			detail, err := l.javdb.Detail(ctx, work.MovieID)
 			if err != nil {
-				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				loopops.RecordUpstreamError(l.metrics, "javdb", appapi.IsPermanent(err))
 				if appapi.IsAuthError(err) {
 					return fmt.Errorf("subscription read detail %s: %w", work.MovieID, err)
 				}
@@ -368,7 +369,7 @@ func (l *Loop) round(ctx context.Context) error {
 			}
 		}
 
-		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Candidate{
+		outcome, err := l.enqueuer.Enqueue(ctx, enqueue.Todo{
 			MovieID:        work.MovieID,
 			Number:         work.Number,
 			SubscriptionID: &sub.ID,
@@ -387,7 +388,7 @@ func (l *Loop) round(ctx context.Context) error {
 	if detailAttempts > 0 && detailFailures == detailAttempts {
 		return fmt.Errorf("subscription detail reads all failed (%d): %w", detailAttempts, lastDetailErr)
 	}
-	l.refreshBacklog(ctx)
+	loopops.RefreshBacklog(ctx, l.store, l.metrics, l.logger, loopName, l.nowFn)
 	l.logger.Info("subscription round summary",
 		"loop", loopName,
 		"seen", seen,
@@ -397,27 +398,6 @@ func (l *Loop) round(ctx context.Context) error {
 		"dry_run", l.dryRun,
 	)
 	return nil
-}
-
-func (l *Loop) refreshBacklog(ctx context.Context) {
-	pending, oldest, err := l.store.PendingVersionStats(ctx)
-	if err != nil {
-		l.logger.Warn("subscription pending stats failed", "loop", loopName, "error", err.Error())
-		return
-	}
-	age := time.Duration(0)
-	if oldest != nil {
-		age = l.nowFn().Sub(*oldest)
-		if age < 0 {
-			age = 0
-		}
-	}
-	removals, err := l.store.CountListRemovalsPending(ctx)
-	if err != nil {
-		l.logger.Warn("subscription removal backlog failed", "loop", loopName, "error", err.Error())
-		return
-	}
-	l.metrics.SetBacklog(pending, age, removals)
 }
 
 func (l *Loop) hasRecord(ctx context.Context, movieID string) (bool, error) {
@@ -519,12 +499,4 @@ func shanghaiDate(now time.Time) time.Time {
 	}
 	local := now.In(loc)
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
-}
-
-func (l *Loop) recordUpstreamError(upstream string, err error, permanent bool) {
-	if permanent {
-		l.metrics.RecordUpstream(upstream, "permanent")
-		return
-	}
-	l.metrics.RecordUpstream(upstream, "transient")
 }
