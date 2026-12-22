@@ -19,6 +19,8 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/config"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/2017fighting/javdb-watcher/internal/store"
 	"github.com/2017fighting/javdb-watcher/internal/storetest"
 	"github.com/2017fighting/javdb-watcher/internal/subscribe"
@@ -546,5 +548,153 @@ func TestSubscriptionRoundFiltersByFloorAndExistingRecordsAndRechecksNoMagnet(t 
 		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
 			t.Errorf("%s task exists after round 2", id)
 		}
+	}
+}
+
+func TestSubscriptionRoundHandsOffWithOwnBudgetSourceAndSummary(t *testing.T) {
+	ctx := context.Background()
+	fx := newFixture(t, 2,
+		config.Subscription{ID: "actorA", Note: "A"},
+		config.Subscription{ID: "actorB", Note: "B"},
+	)
+	fx.javdb.setActorPages("actorA",
+		[]map[string]string{
+			{"id": "noMagnetA", "number": "NM-A", "release_date": "2026-12-22"},
+			{"id": "handA1", "number": "HA-001", "release_date": "2026-12-22"},
+			{"id": "handA2", "number": "HA-002", "release_date": "2026-12-22"},
+		},
+	)
+	fx.javdb.setActorPages("actorB",
+		[]map[string]string{
+			{"id": "noMagnetB", "number": "NM-B", "release_date": "2026-12-22"},
+			{"id": "handB1", "number": "HB-001", "release_date": "2026-12-22"},
+			{"id": "handB2", "number": "HB-002", "release_date": "2026-12-22"},
+		},
+	)
+	hashes := map[string]string{
+		"handA1": strings.Repeat("1", 40),
+		"handA2": strings.Repeat("2", 40),
+		"handB1": strings.Repeat("3", 40),
+		"handB2": strings.Repeat("4", 40),
+	}
+	for movieID, hash := range hashes {
+		fx.javdb.setMagnets(movieID, validMagnet(hash, true, true, 100, "2026-12-22"))
+	}
+
+	var sawSubscriptionID *int64
+	fx.qbt.setOnAdd(func(form url.Values) {
+		task, err := fx.store.GetTask(ctx, "handA1")
+		if err == nil {
+			sawSubscriptionID = task.SubscriptionID
+		}
+	})
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	subA, err := fx.store.GetSubscriptionByActorID(ctx, "actorA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sawSubscriptionID == nil || *sawSubscriptionID != subA.ID {
+		t.Errorf("task at add time had subscription_id=%v, want %d", sawSubscriptionID, subA.ID)
+	}
+
+	calls := fx.worksCalls()
+	for _, actorID := range []string{"actorA", "actorB"} {
+		if got := strings.Join(calls[actorID], ","); got != "1,2,3" {
+			t.Errorf("%s work pages = %q, want 1,2,3", actorID, got)
+		}
+	}
+
+	adds := 0
+	for _, req := range fx.qbtRequests() {
+		if req.path != "/api/v2/torrents/add" {
+			continue
+		}
+		adds++
+		if req.form.Get("category") != "jav" {
+			t.Errorf("add category = %q, want jav", req.form.Get("category"))
+		}
+		if req.form.Get("urls") == "" || len(req.form) != 2 {
+			t.Errorf("add form = %v, want only category and urls", req.form)
+		}
+		for _, forbidden := range []string{"savepath", "tags", "autoTMM"} {
+			if req.form.Has(forbidden) {
+				t.Errorf("add request must not carry %s", forbidden)
+			}
+		}
+	}
+	if adds != 2 {
+		t.Fatalf("qbt add requests = %d, want 2 (round budget)", adds)
+	}
+	for _, req := range fx.javdbRequests() {
+		if strings.Contains(req.path, "/movie_actions") || strings.HasPrefix(req.path, "/api/v1/lists/") {
+			t.Errorf("subscription round touched JavDB list: %s", req.path)
+		}
+	}
+
+	for _, id := range []string{"handA1", "handA2"} {
+		v, err := fx.store.VersionByMovieID(ctx, id)
+		if err != nil {
+			t.Fatalf("%s version: %v", id, err)
+		}
+		if v.State != store.StateHandedOff || v.ListRemovalPending || v.Infohash != hashes[id] {
+			t.Errorf("%s version = %+v, want handed_off without removal flag", id, v)
+		}
+	}
+	for _, id := range []string{"noMagnetA", "noMagnetB", "handB1", "handB2"} {
+		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s task err = %v, want ErrNotFound", id, err)
+		}
+		if _, err := fx.store.VersionByMovieID(ctx, id); err != store.ErrNotFound {
+			t.Errorf("%s version err = %v, want ErrNotFound", id, err)
+		}
+	}
+
+	// Metrics: subscription loop has its own handoff counter and success stamp.
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("subscription")); got != 2 {
+		t.Errorf("handoffs_total{subscription} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.HandoffsTotal.WithLabelValues("poll")); got != 0 {
+		t.Errorf("handoffs_total{poll} = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.LoopIterations.WithLabelValues("subscription", "ok")); got != 1 {
+		t.Errorf("loop_iterations{subscription,ok} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.LoopLastSuccess.WithLabelValues("subscription")); got != float64(fixedNow.Unix()) {
+		t.Errorf("last success = %v, want %d", got, fixedNow.Unix())
+	}
+	if got := testutil.ToFloat64(fx.metrics.ListItemsWaitingForMagnet); got != 0 {
+		t.Errorf("list waiting metric changed by subscription round: %v", got)
+	}
+
+	// Logs: exactly one info summary with the round counts; per-item detail at debug.
+	infoCount := 0
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "error" {
+			t.Errorf("unexpected error log: %v", line)
+		}
+		if line["level"] != "info" {
+			continue
+		}
+		infoCount++
+		if line["loop"] != "subscription" || line["seen"] != float64(6) ||
+			line["handed_off"] != float64(2) || line["waiting_for_magnet"] != float64(1) {
+			t.Errorf("summary fields wrong: %v", line)
+		}
+	}
+	if infoCount != 1 {
+		t.Fatalf("info log count = %d, want 1; logs=%v", infoCount, fx.logLines(t))
+	}
+	sawHandoffDebug := false
+	for _, line := range fx.logLines(t) {
+		if line["level"] == "debug" && line["msg"] == "subscription item handed off" &&
+			line["movie_id"] == "handA1" && line["infohash"] == hashes["handA1"] &&
+			line["source"] == store.SourceJavDBMagnet && line["category"] == "jav" {
+			sawHandoffDebug = true
+		}
+	}
+	if !sawHandoffDebug {
+		t.Errorf("missing subscription handoff debug log; logs=%v", fx.logLines(t))
 	}
 }
