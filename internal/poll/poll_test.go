@@ -963,3 +963,69 @@ func TestPollRoundMarksVersionFailedOnPermanentQBTReject(t *testing.T) {
 		t.Errorf("failed version changed to %q", got.State)
 	}
 }
+
+func TestPollRoundMarksVersionFailedWhenMagnetDisappearsUpstream(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusServiceUnavailable, "service unavailable")
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("initial Round: %v", err)
+	}
+	if v, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatalf("pending version: %v", err)
+	} else if v.State != store.StatePending || v.Attempts != 1 {
+		t.Fatalf("first round version = %+v, want pending attempts=1", v)
+	}
+	addsBefore := len(addRequests(fx))
+
+	// The selected infohash is gone from upstream magnets before the retry.
+	fx.javdb.setMagnets("movieA", validMagnet(hashB, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(0, "Ok.")
+	fx.advance(time.Minute)
+
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("retry Round: %v", err)
+	}
+
+	v, err := fx.store.VersionByMovieID(ctx, "movieA")
+	if err != nil {
+		t.Fatalf("version after magnet disappearance: %v", err)
+	}
+	if v.State != store.StateFailed || v.LastError == "" || v.NextAttemptAt != nil {
+		t.Fatalf("version after magnet disappearance = %+v, want failed with last_error", v)
+	}
+	if got := len(addRequests(fx)); got != addsBefore {
+		t.Errorf("qbt add requests after magnet disappearance = %d, want %d (no add attempt)", got, addsBefore)
+	}
+	errorLogs := 0
+	for _, line := range fx.logLines(t) {
+		if line["level"] != "error" {
+			continue
+		}
+		errorLogs++
+		if line["movie_id"] != "movieA" || line["infohash"] != hashA || line["error"] == "" {
+			t.Errorf("magnet disappearance error log missing fields: %v", line)
+		}
+	}
+	if errorLogs != 1 {
+		t.Errorf("error logs = %d, want exactly 1; logs=%v", errorLogs, fx.logLines(t))
+	}
+
+	fx.advance(time.Hour)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round after failure: %v", err)
+	}
+	if got := len(addRequests(fx)); got != addsBefore {
+		t.Errorf("failed version retried: adds = %d, want %d", got, addsBefore)
+	}
+	if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+		t.Fatal(err)
+	} else if got.State != store.StateFailed {
+		t.Errorf("failed version changed to %q", got.State)
+	}
+}
