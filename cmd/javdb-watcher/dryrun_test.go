@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -129,29 +127,11 @@ func shanghaiToday() string {
 }
 
 func TestRuntimeDryRunFlagMetricsZeroWritesAndInfoLogs(t *testing.T) {
-	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
-	t.Cleanup(func() {
-		javdbHost = oldHost
-		logOutput = oldOut
-		qbtURLOverride = oldQBT
-	})
-
 	admin, schema, dsn := storetest.NewSchema(t)
 	javdbSrv, removeCalls := newDryRunJavDB(t, shanghaiToday())
 	qbtSrv, addCalls := newDryRunQBT(t)
-	javdbHost = javdbSrv.URL
-	qbtURLOverride = qbtSrv.URL
-	var logBuf lockedBuffer
-	logOutput = &logBuf
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
-	cfgYAML := fmt.Sprintf(`javdb:
+	cfgYAML := `javdb:
   list_id: k4EVE4
 subscriptions:
   - id: EvkJ
@@ -162,46 +142,28 @@ loop:
   poll: 15m
   subscription: 15m
 http:
-  metrics_listen: %q
-`, addr)
-	args := []string{"--dry-run", "-config", writeConfig(t, cfgYAML)}
+  metrics_listen: "127.0.0.1:0"
+`
+	path := writeConfig(t, editConfig(t, cfgYAML, map[string]map[string]string{
+		"qbt": {"url": qbtSrv.URL},
+	}))
+	args := []string{"--dry-run", "-config", path}
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": dsn,
+		"JW_JAVDB_HOST":   javdbSrv.URL,
 	}
 
-	a, code := startup(args, runtimeEnvLookup(env))
-	if code != 0 {
-		t.Fatalf("startup(--dry-run) code = %d, want 0; output:\n%s", code, logBuf.String())
-	}
-	rt := newRuntimeApp(a)
-	rt.clock = newManualClock()
-	rounds := make(chan string, 4)
-	rt.onRoundDone = func(loop string) { rounds <- loop }
-	if err := rt.start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-
-	// Wait until both loops finish their first round.
-	finished := map[string]bool{}
-	timeout := time.After(5 * time.Second)
-	for len(finished) < 2 {
-		select {
-		case loop := <-rounds:
-			finished[loop] = true
-		case <-timeout:
-			t.Fatalf("loops did not finish first round (finished=%v); logs:\n%s", finished, logBuf.String())
-		}
-	}
-	metricsText := scrapeMetrics(t, addr)
-
+	p := startBinary(t, args, env)
+	addr := waitForStarted(t, p)
+	metricsText := waitForMetrics(t, addr, "both loops first round", func(body string) bool {
+		return strings.Contains(body, `jw_loop_iterations_total{loop="poll",result="ok"} 1`) &&
+			strings.Contains(body, `jw_loop_iterations_total{loop="subscription",result="ok"} 1`)
+	})
 	if !strings.Contains(metricsText, "jw_dry_run 1\n") {
 		t.Errorf("expected jw_dry_run 1 in /metrics, got:\n%s", metricsText)
 	}
-
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	rt.stop(stopCtx)
+	raw := p.stop()
 
 	if got := addCalls.Load(); got != 0 {
 		t.Errorf("qbt add calls = %d, want 0", got)
@@ -223,14 +185,7 @@ http:
 
 	// Verify per-item info logs with dry_run=true and round summaries.
 	var sawPollItem, sawSubSkip, sawSubItem, sawPollSummary, sawSubSummary bool
-	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
-		if line == "" {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
+	for _, entry := range parseLogLines(raw) {
 		if entry["level"] != "info" {
 			continue
 		}
@@ -252,34 +207,16 @@ http:
 	}
 	if !sawPollItem || !sawSubSkip || !sawSubItem || !sawPollSummary || !sawSubSummary {
 		t.Errorf("missing expected info dry_run logs (pollItem=%v subSkip=%v subItem=%v pollSummary=%v subSummary=%v);\nlogs:\n%s",
-			sawPollItem, sawSubSkip, sawSubItem, sawPollSummary, sawSubSummary, logBuf.String())
+			sawPollItem, sawSubSkip, sawSubItem, sawPollSummary, sawSubSummary, raw)
 	}
 }
 
 func TestRuntimeNonDryRunSetsMetricZero(t *testing.T) {
-	oldHost, oldOut, oldQBT := javdbHost, logOutput, qbtURLOverride
-	t.Cleanup(func() {
-		javdbHost = oldHost
-		logOutput = oldOut
-		qbtURLOverride = oldQBT
-	})
-
 	_, _, dsn := storetest.NewSchema(t)
 	javdbSrv, _ := newDryRunJavDB(t, shanghaiToday())
 	qbtSrv, _ := newDryRunQBT(t)
-	javdbHost = javdbSrv.URL
-	qbtURLOverride = qbtSrv.URL
-	var logBuf lockedBuffer
-	logOutput = &logBuf
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-
-	cfgYAML := fmt.Sprintf(`javdb:
+	cfgYAML := `javdb:
   list_id: k4EVE4
 qbt:
   url: http://qbittorrent.example:8082
@@ -287,30 +224,23 @@ loop:
   poll: 0
   subscription: 0
 http:
-  metrics_listen: %q
-`, addr)
-	args := []string{"-config", writeConfig(t, cfgYAML)}
+  metrics_listen: "127.0.0.1:0"
+`
+	path := writeConfig(t, editConfig(t, cfgYAML, map[string]map[string]string{
+		"qbt": {"url": qbtSrv.URL},
+	}))
+	args := []string{"-config", path}
 	env := map[string]string{
 		"JW_JAVDB_TOKEN":  "token-secret-value",
 		"JW_DATABASE_URL": dsn,
+		"JW_JAVDB_HOST":   javdbSrv.URL,
 	}
 
-	a, code := startup(args, runtimeEnvLookup(env))
-	if code != 0 {
-		t.Fatalf("startup code = %d, want 0; output:\n%s", code, logBuf.String())
-	}
-	rt := newRuntimeApp(a)
-	if err := rt.start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		rt.stop(stopCtx)
-	}()
-
+	p := startBinary(t, args, env)
+	addr := waitForStarted(t, p)
 	metricsText := scrapeMetrics(t, addr)
 	if !strings.Contains(metricsText, "jw_dry_run 0\n") {
 		t.Errorf("expected jw_dry_run 0 in /metrics, got:\n%s", metricsText)
 	}
+	p.stop()
 }
