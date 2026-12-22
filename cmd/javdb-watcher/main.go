@@ -28,6 +28,14 @@ import (
 
 const defaultConnectBudget = 60 * time.Second
 
+// runtimeOverrides carries the upstream hosts and database connect budget used
+// for one startup. Production always uses the compiled-in defaults.
+type runtimeOverrides struct {
+	mteamHost             string
+	javdbHost             string
+	databaseConnectBudget time.Duration
+}
+
 func main() {
 	os.Exit(runServe(os.Args[1:], os.LookupEnv))
 }
@@ -87,11 +95,16 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	paused := pause.New(metrics, logger)
 	mteamConfigured := cfg.MTeam.Enabled && strings.TrimSpace(cfg.MTeamAPIKey) != ""
 	metrics.SetMTeamConfigured(mteamConfigured)
-	mteamHost := envOverride(lookupEnv, "JW_MTEAM_HOST", mteam.DefaultHost)
+	overrides := runtimeOverrides{
+		mteamHost:             mteam.DefaultHost,
+		javdbHost:             appapi.DefaultHost,
+		databaseConnectBudget: defaultConnectBudget,
+	}
+	applyTestHooks(lookupEnv, &overrides)
 	var mteamClient poll.MTeam
 	if mteamConfigured {
 		mteamClient = mteam.New(mteam.Options{
-			Host:   mteamHost,
+			Host:   overrides.mteamHost,
 			APIKey: cfg.MTeamAPIKey,
 			Observer: func(result string) {
 				metrics.RecordUpstream("mteam", result)
@@ -101,9 +114,8 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		logger.Warn("M-Team is not configured; continuing with JavDB magnets only", "mteam_configured", false, "dry_run", *dryRun)
 	}
 
-	javdbHost := envOverride(lookupEnv, "JW_JAVDB_HOST", appapi.DefaultHost)
 	client := &appapi.Client{
-		Host:     javdbHost,
+		Host:     overrides.javdbHost,
 		Token:    cfg.JavDBToken,
 		Identity: appapi.DefaultIdentity(),
 		Devices:  appapi.NewDeviceManager(),
@@ -113,7 +125,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 		return nil, 1
 	}
 
-	st, err := store.Open(context.Background(), cfg.DatabaseURL, databaseConnectBudget(lookupEnv))
+	st, err := store.Open(context.Background(), cfg.DatabaseURL, overrides.databaseConnectBudget)
 	if err != nil {
 		logger.Error("database startup failed", "field", "JW_DATABASE_URL", "reason", err.Error())
 		logger.Error("startup checks failed", "invalid", 1)
@@ -381,27 +393,6 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, dryRu
 		"dry_run", dryRun,
 	)
 	return false
-}
-
-// envOverride reads an optional operational override; empty or unset keeps
-// the default. Tests use the same binary-level entry points to point at fake
-// upstreams instead of package globals.
-func envOverride(lookupEnv func(string) (string, bool), key, fallback string) string {
-	if value, ok := lookupEnv(key); ok {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed
-		}
-	}
-	return fallback
-}
-
-func databaseConnectBudget(lookupEnv func(string) (string, bool)) time.Duration {
-	if value, ok := lookupEnv("JW_DATABASE_CONNECT_BUDGET"); ok {
-		if d, err := time.ParseDuration(strings.TrimSpace(value)); err == nil && d > 0 {
-			return d
-		}
-	}
-	return defaultConnectBudget
 }
 
 func parseLogLevel(level string) slog.Level {
