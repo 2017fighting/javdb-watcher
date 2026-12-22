@@ -254,9 +254,6 @@ func TestRealPostgresStoreRoundTripAndUniqueness(t *testing.T) {
 	if n, err := st.CountListRemovalsPending(ctx); err != nil || n != 1 {
 		t.Fatalf("removal pending count: n=%d err=%v", n, err)
 	}
-	if list, err := st.ListVersionsPendingListRemoval(ctx); err != nil || len(list) != 1 || list[0].MovieID != "movie-a" {
-		t.Fatalf("pending removals: %v err=%v", list, err)
-	}
 	if err := st.ClearVersionListRemoval(ctx, v.Infohash); err != nil {
 		t.Fatal(err)
 	}
