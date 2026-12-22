@@ -577,15 +577,22 @@ func startupForMetricsTest(t *testing.T, config string, env map[string]string) (
 
 func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
 	cases := []struct {
-		name   string
-		config string
+		name     string
+		config   string
+		mteamKey bool
 	}{
-		{name: "missing env key and default disabled", config: validConfig},
+		{name: "missing env key and default enabled", config: validConfig},
 		{name: "enabled but missing env key", config: validConfig + "mteam:\n  enabled: true\n"},
+		{name: "explicitly disabled without env key", config: validConfig + "mteam:\n  enabled: false\n"},
+		{name: "explicitly disabled with env key", config: validConfig + "mteam:\n  enabled: false\n", mteamKey: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			a, raw := startupForMetricsTest(t, tc.config, validEnv())
+			env := validEnv()
+			if tc.mteamKey {
+				env["JW_MTEAM_API_KEY"] = "mteam-secret-value"
+			}
+			a, raw := startupForMetricsTest(t, tc.config, env)
 			if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 0 {
 				t.Errorf("jw_mteam_configured = %v, want 0", got)
 			}
@@ -609,24 +616,32 @@ func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
 }
 
 func TestStartupWithMTeamConfiguresMetricAndClient(t *testing.T) {
-	config := validConfig + `mteam:
-  enabled: true
-`
-	env := validEnv()
-	env["JW_MTEAM_API_KEY"] = "mteam-secret-value"
-	a, raw := startupForMetricsTest(t, config, env)
-	if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 1 {
-		t.Errorf("jw_mteam_configured = %v, want 1", got)
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{name: "default enabled", config: validConfig},
+		{name: "explicitly enabled", config: validConfig + "mteam:\n  enabled: true\n"},
 	}
-	if a.mteam == nil {
-		t.Error("configured startup did not build an M-Team client")
-	}
-	if strings.Contains(raw, "mteam-secret-value") {
-		t.Errorf("M-Team api key leaked into startup logs:\n%s", raw)
-	}
-	for _, line := range parseLogLines(raw) {
-		if line["level"] == "warn" {
-			t.Errorf("unexpected warn with M-Team configured: %v", line)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			env["JW_MTEAM_API_KEY"] = "mteam-secret-value"
+			a, raw := startupForMetricsTest(t, tc.config, env)
+			if got := testutil.ToFloat64(a.metrics.MTeamConfigured); got != 1 {
+				t.Errorf("jw_mteam_configured = %v, want 1", got)
+			}
+			if a.mteam == nil {
+				t.Error("configured startup did not build an M-Team client")
+			}
+			if strings.Contains(raw, "mteam-secret-value") {
+				t.Errorf("M-Team api key leaked into startup logs:\n%s", raw)
+			}
+			for _, line := range parseLogLines(raw) {
+				if line["level"] == "warn" {
+					t.Errorf("unexpected warn with M-Team configured: %v", line)
+				}
+			}
+		})
 	}
 }
