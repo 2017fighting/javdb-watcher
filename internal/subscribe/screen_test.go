@@ -140,7 +140,7 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 
 	summaryFound := false
 	for _, line := range fx.logLines(t) {
-		if line["level"] == "info" && line["msg"] == "subscription round summary" {
+		if line["level"] == "info" && line["loop"] == "subscription" && line["dry_run"] == false {
 			summaryFound = true
 			if line["seen"] != float64(3) || line["handed_off"] != float64(1) || line["skipped"] != float64(2) {
 				t.Errorf("summary fields = %v", line)

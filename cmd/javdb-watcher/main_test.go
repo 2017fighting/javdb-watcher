@@ -657,7 +657,8 @@ func TestLogFormatDefaultsToJSONAndSwitchesToText(t *testing.T) {
 		}
 		found := false
 		for _, log := range logs {
-			if log["msg"] == "configuration loaded" && log["log_format"] == "json" {
+			if log["level"] == "info" && log["log_level"] == "info" &&
+				log["log_format"] == "json" && log["dry_run"] == false {
 				found = true
 			}
 		}
@@ -808,7 +809,7 @@ func TestRunMigrationFailureExitsOneWithoutRetry(t *testing.T) {
 	}
 }
 
-func startDelayedProxy(t *testing.T, target string) (addr string, release func()) {
+func startDelayedProxy(t *testing.T, target string) (addr string, release func(), rejected <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -817,6 +818,8 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 	t.Cleanup(func() { _ = ln.Close() })
 	var ready atomic.Bool
 	release = func() { ready.Store(true) }
+	rejectedCh := make(chan struct{}, 1)
+
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -824,6 +827,10 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 				return
 			}
 			if !ready.Load() {
+				select {
+				case rejectedCh <- struct{}{}:
+				default:
+				}
 				_ = conn.Close()
 				continue
 			}
@@ -839,7 +846,7 @@ func startDelayedProxy(t *testing.T, target string) (addr string, release func()
 			}(conn)
 		}
 	}()
-	return ln.Addr().String(), release
+	return ln.Addr().String(), release, rejectedCh
 }
 
 func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
@@ -849,7 +856,7 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := net.JoinHostPort(baseCfg.ConnConfig.Host, strconv.Itoa(int(baseCfg.ConnConfig.Port)))
-	proxyAddr, release := startDelayedProxy(t, target)
+	proxyAddr, release, rejected := startDelayedProxy(t, target)
 
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -859,8 +866,13 @@ func TestBinaryRecoversWhenPostgresComesBackInsideWindow(t *testing.T) {
 	proxyDSN := u.String()
 
 	go func() {
-		time.Sleep(200 * time.Millisecond)
-		release()
+		select {
+		case <-rejected:
+			release()
+		case <-time.After(5 * time.Second):
+			release()
+			t.Errorf("startup never attempted to connect before Postgres became available")
+		}
 	}()
 
 	env := map[string]string{

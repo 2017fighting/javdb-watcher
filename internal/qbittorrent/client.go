@@ -1,6 +1,6 @@
 // Package qbittorrent is the qBittorrent WebUI API client surface used by
 // javdb-watcher: login, existence check, and magnet add. It never rewrites
-// tags, savepaths, autorun, or other torrents' settings.
+// tags, savepaths, autorun, or the options of other torrents.
 package qbittorrent
 
 import (
