@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
+	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pin"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
@@ -24,6 +25,11 @@ const (
 type JavDB interface {
 	AllListItems(ctx context.Context, listID string) ([]appapi.ListItem, error)
 	Magnets(ctx context.Context, movieID string) ([]appapi.Magnet, error)
+}
+
+// MTeam is the optional private-tracker surface a poll round needs.
+type MTeam interface {
+	Resolve(ctx context.Context, number string) (mteam.Torrent, error)
 }
 
 // QBT is the qBittorrent surface a poll round needs.
@@ -49,6 +55,7 @@ type Options struct {
 	Category    string
 	MaxPerRound int
 	JavDB       JavDB
+	MTeam       MTeam
 	QBT         QBT
 	Store       Store
 	Metrics     *obs.Metrics
@@ -62,6 +69,7 @@ type Loop struct {
 	category    string
 	maxPerRound int
 	javdb       JavDB
+	mteam       MTeam
 	qbt         QBT
 	store       Store
 	metrics     *obs.Metrics
@@ -76,6 +84,7 @@ func New(opts Options) *Loop {
 		category:    opts.Category,
 		maxPerRound: opts.MaxPerRound,
 		javdb:       opts.JavDB,
+		mteam:       opts.MTeam,
 		qbt:         opts.QBT,
 		store:       opts.Store,
 		metrics:     opts.Metrics,
