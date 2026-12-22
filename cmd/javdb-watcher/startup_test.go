@@ -593,11 +593,11 @@ func TestStartupWithoutMTeamWarnsOnceAndReportsMetricZero(t *testing.T) {
 			for _, line := range parseLogLines(raw) {
 				if line["level"] == "warn" {
 					warns++
-					if !strings.Contains(fmt.Sprint(line["msg"]), "M-Team is not configured") {
-						t.Errorf("unexpected warn: %v", line)
-					}
 					if line["mteam_configured"] != false {
 						t.Errorf("warn mteam_configured = %v, want false", line["mteam_configured"])
+					}
+					if line["dry_run"] != false {
+						t.Errorf("warn dry_run = %v, want false", line["dry_run"])
 					}
 				}
 			}

@@ -438,6 +438,7 @@ func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number s
 		"infohash", v.Infohash,
 		"source", v.Source,
 		"category", e.category,
+		"dry_run", e.dryRun,
 	)
 	return true, nil
 }
