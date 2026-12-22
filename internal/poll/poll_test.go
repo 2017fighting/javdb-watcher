@@ -849,3 +849,58 @@ func TestPollRoundRetriesTransientAddAfterBackoffAndTracksPendingAge(t *testing.
 		t.Errorf("handoffs_total = %v, want 1", got)
 	}
 }
+
+func TestPollRoundTransientBackoffDoublesAndCapsAt30m(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	fx.javdb.setItems([]map[string]string{
+		{"id": "movieA", "number": "ABC-001"},
+	}, []map[string]string{})
+	fx.javdb.setMagnets("movieA", validMagnet(hashA, true, true, 100, "2026-12-22"))
+	fx.qbt.setAdd(http.StatusServiceUnavailable, "service unavailable")
+
+	delays := []time.Duration{
+		time.Minute,
+		2 * time.Minute,
+		4 * time.Minute,
+		8 * time.Minute,
+		16 * time.Minute,
+		30 * time.Minute,
+		30 * time.Minute,
+	}
+	for i, delay := range delays {
+		roundAt := fx.now
+		if err := fx.loop.Round(ctx); err != nil {
+			t.Fatalf("Round for attempt %d: %v", i+1, err)
+		}
+		attempts := i + 1
+		v, err := fx.store.VersionByMovieID(ctx, "movieA")
+		if err != nil {
+			t.Fatalf("version after attempt %d: %v", attempts, err)
+		}
+		if v.State != store.StatePending || v.Attempts != attempts || v.LastError == "" {
+			t.Fatalf("version after attempt %d = %+v", attempts, v)
+		}
+		wantNext := roundAt.Add(delay)
+		if v.NextAttemptAt == nil || !v.NextAttemptAt.Equal(wantNext) {
+			t.Fatalf("attempt %d next_attempt_at = %v, want round time %s + %s", attempts, v.NextAttemptAt, roundAt, delay)
+		}
+		if got := len(addRequests(fx)); got != attempts {
+			t.Fatalf("qbt add requests after attempt %d = %d, want %d", attempts, got, attempts)
+		}
+
+		fx.advance(delay - time.Second)
+		if err := fx.loop.Round(ctx); err != nil {
+			t.Fatalf("Round before due for attempt %d: %v", attempts, err)
+		}
+		if got := len(addRequests(fx)); got != attempts {
+			t.Fatalf("retried before due after attempt %d: adds = %d, want %d", attempts, got, attempts)
+		}
+		if got, err := fx.store.VersionByMovieID(ctx, "movieA"); err != nil {
+			t.Fatal(err)
+		} else if got.Attempts != attempts || got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(wantNext) {
+			t.Fatalf("version changed before due for attempt %d: %+v", attempts, got)
+		}
+		fx.advance(time.Second)
+	}
+}
