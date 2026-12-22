@@ -44,7 +44,8 @@ func (h Hit) HasChineseSubtitle() bool {
 	return false
 }
 
-// SelectHit 按规格顺序挑一条候选。空候选返回 false（调用方据此降级）。
+// SelectHit 按本文件的确定性裁决顺序（seeders 降序 → 折扣 FREE 优先 → 体积降序 → id 升序）
+// 挑一条候选；空候选返回 false（调用方据此降级）。
 func SelectHit(hits []Hit) (Hit, bool) {
 	if len(hits) == 0 {
 		return Hit{}, false
