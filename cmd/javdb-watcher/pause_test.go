@@ -51,6 +51,8 @@ func (f *runtimeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"movies":[]}}`))
+	case "/api/v2/tags":
+		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"tags":[]}}`))
 	default:
 		http.NotFound(w, r)
 	}

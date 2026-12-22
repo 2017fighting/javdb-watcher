@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Minimal upstream mocks for scripts/verify-image.sh.
 
-Serves the two startup dependencies the watcher checks before exposing
-/metrics: JavDB's signed App API over HTTPS (device registration + list probe)
-and qBittorrent's login endpoint over HTTP. Loop intervals are set to 0 by the
-verification config, so no other endpoint is needed.
+Serves the startup dependencies the watcher checks before exposing /metrics:
+JavDB's signed App API over HTTPS (device registration + anonymous list probe
++ bearer-authenticated tags probe) and qBittorrent's login endpoint over HTTP.
+Loop intervals are set to 0 by the verification config, so no other endpoint is
+needed.
 """
 
 import argparse
@@ -52,6 +53,18 @@ class JavDBHandler(BaseHTTPRequestHandler):
             page = parse_qs(parsed.query).get("page", ["1"])[0]
             lists = [{"id": "k4EVE4", "name": "verify", "privacy": "", "is_default": True, "movies_count": 0}]
             self._ok({"lists": lists if page == "1" else []})
+            return
+        if parsed.path == "/api/v2/tags":
+            auth = self.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or not auth[len("Bearer "):].strip():
+                self._send_json(200, {
+                    "success": 0,
+                    "action": "JWTVerificationError",
+                    "message": "token invalid",
+                    "data": None,
+                })
+                return
+            self._ok({"tags": []})
             return
         self._send_json(404, {"success": 0, "action": "NotFound", "message": "unknown path", "data": None})
 
