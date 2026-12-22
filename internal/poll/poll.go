@@ -11,6 +11,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/enqueue"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
 
@@ -59,6 +60,7 @@ type Options struct {
 	Metrics     *obs.Metrics
 	Logger      *slog.Logger
 	Now         func() time.Time
+	Pause       *pause.Controller
 }
 
 // Loop executes the poll loop's rounds.
@@ -73,6 +75,8 @@ type Loop struct {
 	metrics     *obs.Metrics
 	logger      *slog.Logger
 	nowFn       func() time.Time
+	pause       *pause.Controller
+	listErrors  int
 	enqueuer    *enqueue.Enqueuer
 }
 
@@ -99,6 +103,10 @@ func New(opts Options) *Loop {
 	if l.nowFn == nil {
 		l.nowFn = time.Now
 	}
+	l.pause = opts.Pause
+	if l.pause == nil {
+		l.pause = pause.New(l.metrics, l.logger)
+	}
 	l.enqueuer = enqueue.New(enqueue.Options{
 		Loop:               loopName,
 		ListRemovalPending: true,
@@ -110,23 +118,40 @@ func New(opts Options) *Loop {
 		Metrics:            l.metrics,
 		Logger:             l.logger,
 		Now:                l.nowFn,
+		Pause:              l.pause,
 	})
 	return l
 }
 
 // Round runs one poll round: read every list page until empty, resolve each
 // item without a version record, persist pending before adding, mark handed
-// off on success, then emit one info summary.
+// off on success, then emit one info summary. A terminal JavDB failure pauses
+// both loops; transient failures fail only this round.
 func (l *Loop) Round(ctx context.Context) (err error) {
+	if l.pause.Paused() {
+		return nil
+	}
 	defer func() {
+		if l.pause.Paused() && err == nil {
+			return
+		}
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
+			if appapi.IsAuthError(err) {
+				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+			}
 			return
 		}
 		l.metrics.LoopIterations.WithLabelValues(loopName, "ok").Inc()
 		l.metrics.RecordLoopSuccess(loopName, l.nowFn())
 	}()
+	return l.round(ctx)
+}
 
+func (l *Loop) round(ctx context.Context) error {
+	if l.pause.Paused() {
+		return nil
+	}
 	if err := l.processListRemovals(ctx); err != nil {
 		return err
 	}
@@ -135,9 +160,19 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	items, err := l.javdb.AllListItems(ctx, l.listID)
 	if err != nil {
 		l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
-		l.logger.Error("poll read list failed", "loop", loopName, "error_code", appapi.Classify(err), "error", err.Error())
+		if appapi.IsAuthError(err) {
+			return fmt.Errorf("poll read list: %w", err)
+		}
+		l.listErrors++
+		if l.listErrors >= 3 {
+			pauseErr := fmt.Errorf("poll read list failed 3 consecutive rounds: %w", err)
+			l.pause.Trigger(pause.ReasonListGone, pauseErr)
+			return pauseErr
+		}
+		l.logger.Error("poll read list failed", "loop", loopName, "error_code", appapi.Classify(err), "error", err.Error(), "consecutive_failures", l.listErrors)
 		return fmt.Errorf("poll read list: %w", err)
 	}
+	l.listErrors = 0
 	l.metrics.RecordUpstream("javdb", "ok")
 
 	seen := len(items)
@@ -147,6 +182,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		return err
 	}
 	for _, item := range items {
+		if l.pause.Paused() {
+			return nil
+		}
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
 		}
@@ -193,14 +231,23 @@ func (l *Loop) retryDueVersions(ctx context.Context, handedOff *int) error {
 }
 
 func (l *Loop) processListRemovals(ctx context.Context) error {
+	if l.pause.Paused() {
+		return nil
+	}
 	versions, err := l.store.ListDueListRemovals(ctx, l.nowFn())
 	if err != nil {
 		l.logger.Error("poll list due removals failed", "loop", loopName, "error", err.Error())
 		return fmt.Errorf("poll list due removals: %w", err)
 	}
 	for _, v := range versions {
+		if l.pause.Paused() {
+			return nil
+		}
 		if err := l.javdb.RemoveFromList(ctx, l.listID, v.MovieID); err != nil {
 			l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+			if appapi.IsAuthError(err) {
+				return fmt.Errorf("poll remove list item %s: %w", v.MovieID, err)
+			}
 			next := l.nowFn().Add(removalBackoff(v.Attempts))
 			if _, recErr := l.store.RecordListRemovalFailure(ctx, v.Infohash, err.Error(), next); recErr != nil {
 				l.logger.Error("poll record list removal failure failed",

@@ -39,17 +39,19 @@ type recorded struct {
 }
 
 type fakeJavDB struct {
-	mu           sync.Mutex
-	srv          *httptest.Server
-	actorPages   map[string]map[int][]map[string]string
-	listPages    map[int][]map[string]string
-	magnets      map[string][]map[string]any
-	details      map[string]map[string]any
-	vocab        []map[string]any
-	vocabFailure bool
-	requests     []recorded
-	onWorks      func(actorID string)
-	onDetail     func(movieID string)
+	mu                 sync.Mutex
+	srv                *httptest.Server
+	actorPages         map[string]map[int][]map[string]string
+	listPages          map[int][]map[string]string
+	magnets            map[string][]map[string]any
+	details            map[string]map[string]any
+	vocab              []map[string]any
+	vocabFailure       bool
+	detailFailures     int
+	detailAuthFailures int
+	requests           []recorded
+	onWorks            func(actorID string)
+	onDetail           func(movieID string)
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
@@ -108,6 +110,18 @@ func (f *fakeJavDB) setVocabFailure(fail bool) {
 	f.vocabFailure = fail
 }
 
+func (f *fakeJavDB) setDetailFailures(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detailFailures = n
+}
+
+func (f *fakeJavDB) setDetailAuthFailures(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detailAuthFailures = n
+}
+
 func (f *fakeJavDB) setOnWorks(fn func(actorID string)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -154,6 +168,18 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			onDetail(movieID)
 		}
 		f.mu.Lock()
+		if f.detailAuthFailures > 0 {
+			f.detailAuthFailures--
+			f.mu.Unlock()
+			writeJSON(w, map[string]any{"success": 0, "action": "JWTVerificationError", "message": "token invalid", "data": nil})
+			return
+		}
+		if f.detailFailures > 0 {
+			f.detailFailures--
+			f.mu.Unlock()
+			http.Error(w, "detail unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		movie := f.details[movieID]
 		if movie == nil {
 			movie = map[string]any{

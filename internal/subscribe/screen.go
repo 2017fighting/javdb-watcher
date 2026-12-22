@@ -2,6 +2,7 @@ package subscribe
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -23,27 +24,31 @@ type screenRules struct {
 
 // resolveScreen loads and caches the tag vocabulary once per process. A failed
 // read is not cached: the round accepts every work unscreened, logs one warn,
-// and the next round tries again.
-func (l *Loop) resolveScreen(ctx context.Context) *screenRules {
+// and the next round tries again. A credential failure is terminal and returns
+// the wrapped error so the round pauses both loops.
+func (l *Loop) resolveScreen(ctx context.Context) (*screenRules, error) {
 	if l.screen != nil {
-		return l.screen
+		return l.screen, nil
 	}
 	tags, err := l.javdb.TagVocabulary(ctx, tagTypeCategories)
 	if err != nil {
 		l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+		if appapi.IsAuthError(err) {
+			return nil, fmt.Errorf("subscription screen vocabulary: %w", err)
+		}
 		l.metrics.SetScreenVocabularyOK(false)
 		l.logger.Warn("subscription screen vocabulary unavailable; accepting works this round",
 			"loop", loopName,
 			"error_code", appapi.Classify(err),
 			"error", err.Error(),
 		)
-		return nil
+		return nil, nil
 	}
 	l.metrics.RecordUpstream("javdb", "ok")
 	rules := buildScreenRules(tags)
 	l.screen = &rules
 	l.metrics.SetScreenVocabularyOK(true)
-	return l.screen
+	return l.screen, nil
 }
 
 func buildScreenRules(tags []appapi.Tag) screenRules {

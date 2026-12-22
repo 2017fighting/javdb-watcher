@@ -15,6 +15,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/enqueue"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
 
@@ -75,6 +76,7 @@ type Options struct {
 	Metrics       *obs.Metrics
 	Logger        *slog.Logger
 	Now           func() time.Time
+	Pause         *pause.Controller
 }
 
 // Loop executes the subscription loop's rounds.
@@ -89,6 +91,7 @@ type Loop struct {
 	metrics       *obs.Metrics
 	logger        *slog.Logger
 	nowFn         func() time.Time
+	pause         *pause.Controller
 	enqueuer      *enqueue.Enqueuer
 	screen        *screenRules
 }
@@ -116,6 +119,10 @@ func New(opts Options) *Loop {
 	if l.nowFn == nil {
 		l.nowFn = time.Now
 	}
+	l.pause = opts.Pause
+	if l.pause == nil {
+		l.pause = pause.New(l.metrics, l.logger)
+	}
 	l.enqueuer = enqueue.New(enqueue.Options{
 		Loop:               loopName,
 		ListRemovalPending: false,
@@ -127,22 +134,40 @@ func New(opts Options) *Loop {
 		Metrics:            l.metrics,
 		Logger:             l.logger,
 		Now:                l.nowFn,
+		Pause:              l.pause,
 	})
 	return l
 }
 
 // Round runs one subscription round: sync yaml subscriptions into the
-// database, then read the latest works for every enabled subscription.
+// database, then read the latest works for every enabled subscription. A
+// terminal JavDB failure pauses both loops; transient failures fail only this
+// round.
 func (l *Loop) Round(ctx context.Context) (err error) {
+	if l.pause.Paused() {
+		return nil
+	}
 	defer func() {
+		if l.pause.Paused() && err == nil {
+			return
+		}
 		if err != nil {
 			l.metrics.LoopIterations.WithLabelValues(loopName, "error").Inc()
+			if appapi.IsAuthError(err) {
+				l.pause.Trigger(pause.ReasonTokenInvalid, err)
+			}
 			return
 		}
 		l.metrics.LoopIterations.WithLabelValues(loopName, "ok").Inc()
 		l.metrics.RecordLoopSuccess(loopName, l.nowFn())
 	}()
+	return l.round(ctx)
+}
 
+func (l *Loop) round(ctx context.Context) error {
+	if l.pause.Paused() {
+		return nil
+	}
 	if err := l.syncSubscriptions(ctx); err != nil {
 		return err
 	}
@@ -163,17 +188,22 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 			continue
 		}
 		for page := 1; page <= pagesPerSubscription; page++ {
+			if l.pause.Paused() {
+				return nil
+			}
 			works, err := l.javdb.ActressWorks(ctx, sub.ActressActorID, page)
 			if err != nil {
 				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
-				l.logger.Error("subscription read works failed",
-					"loop", loopName,
-					"subscription_id", sub.ID,
-					"actor_id", sub.ActressActorID,
-					"page", page,
-					"error_code", appapi.Classify(err),
-					"error", err.Error(),
-				)
+				if !appapi.IsAuthError(err) {
+					l.logger.Error("subscription read works failed",
+						"loop", loopName,
+						"subscription_id", sub.ID,
+						"actor_id", sub.ActressActorID,
+						"page", page,
+						"error_code", appapi.Classify(err),
+						"error", err.Error(),
+					)
+				}
 				return fmt.Errorf("subscription read works %s page %d: %w", sub.ActressActorID, page, err)
 			}
 			l.metrics.RecordUpstream("javdb", "ok")
@@ -187,9 +217,15 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	handedOff := 0
 	waitingForMagnet := 0
 	skipped := 0
+	detailAttempts := 0
+	detailFailures := 0
+	var lastDetailErr error
 	remaining := 0
 	if l.maxPerRound > 0 {
 		remaining = l.maxPerRound
+	}
+	if l.pause.Paused() {
+		return nil
 	}
 	retried, err := l.enqueuer.RetryDue(ctx, remaining)
 	if err != nil {
@@ -200,6 +236,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 	screenResolved := false
 	var screen *screenRules
 	for _, item := range fetched {
+		if l.pause.Paused() {
+			return nil
+		}
 		if l.maxPerRound > 0 && handedOff >= l.maxPerRound {
 			break
 		}
@@ -219,7 +258,11 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		}
 		processed[work.MovieID] = true
 
-		if l.hasRecord(ctx, work.MovieID) {
+		recorded, err := l.hasRecord(ctx, work.MovieID)
+		if err != nil {
+			return err
+		}
+		if recorded {
 			l.logger.Debug("subscription work already recorded",
 				"loop", loopName,
 				"movie_id", work.MovieID,
@@ -230,12 +273,21 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 
 		if !screenResolved {
 			screenResolved = true
-			screen = l.resolveScreen(ctx)
+			screen, err = l.resolveScreen(ctx)
+			if err != nil {
+				return err
+			}
 		}
 		if screen != nil {
+			detailAttempts++
 			detail, err := l.javdb.Detail(ctx, work.MovieID)
 			if err != nil {
 				l.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
+				if appapi.IsAuthError(err) {
+					return fmt.Errorf("subscription read detail %s: %w", work.MovieID, err)
+				}
+				detailFailures++
+				lastDetailErr = err
 				l.logger.Error("subscription read detail failed",
 					"loop", loopName,
 					"subscription_id", sub.ID,
@@ -297,6 +349,9 @@ func (l *Loop) Round(ctx context.Context) (err error) {
 		}
 	}
 
+	if detailAttempts > 0 && detailFailures == detailAttempts {
+		return fmt.Errorf("subscription detail reads all failed (%d): %w", detailAttempts, lastDetailErr)
+	}
 	l.refreshBacklog(ctx)
 	l.logger.Info("subscription round summary",
 		"loop", loopName,
@@ -329,20 +384,20 @@ func (l *Loop) refreshBacklog(ctx context.Context) {
 	l.metrics.SetBacklog(pending, age, removals)
 }
 
-func (l *Loop) hasRecord(ctx context.Context, movieID string) bool {
+func (l *Loop) hasRecord(ctx context.Context, movieID string) (bool, error) {
 	if _, err := l.store.GetTask(ctx, movieID); err == nil {
-		return true
+		return true, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		l.logger.Warn("subscription task check failed", "loop", loopName, "movie_id", movieID, "error", err.Error())
-		return true
+		return false, fmt.Errorf("subscription task check %s: %w", movieID, err)
 	}
 	if _, err := l.store.VersionByMovieID(ctx, movieID); err == nil {
-		return true
+		return true, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
 		l.logger.Warn("subscription version check failed", "loop", loopName, "movie_id", movieID, "error", err.Error())
-		return true
+		return false, fmt.Errorf("subscription version check %s: %w", movieID, err)
 	}
-	return false
+	return false, nil
 }
 
 func workBeforeFloor(releaseDate, floorDate time.Time) bool {

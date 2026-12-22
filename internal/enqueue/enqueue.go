@@ -14,6 +14,7 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/appapi"
 	"github.com/2017fighting/javdb-watcher/internal/mteam"
 	"github.com/2017fighting/javdb-watcher/internal/obs"
+	"github.com/2017fighting/javdb-watcher/internal/pause"
 	"github.com/2017fighting/javdb-watcher/internal/pin"
 	"github.com/2017fighting/javdb-watcher/internal/qbittorrent"
 	"github.com/2017fighting/javdb-watcher/internal/store"
@@ -83,6 +84,7 @@ type Options struct {
 	Metrics            *obs.Metrics
 	Logger             *slog.Logger
 	Now                func() time.Time
+	Pause              *pause.Controller
 }
 
 // Enqueuer resolves one source, persists pending before adding, handles retry
@@ -98,6 +100,7 @@ type Enqueuer struct {
 	metrics            *obs.Metrics
 	logger             *slog.Logger
 	nowFn              func() time.Time
+	pause              *pause.Controller
 }
 
 // New constructs an Enqueuer.
@@ -113,6 +116,7 @@ func New(opts Options) *Enqueuer {
 		metrics:            opts.Metrics,
 		logger:             opts.Logger,
 		nowFn:              opts.Now,
+		pause:              opts.Pause,
 	}
 	if e.metrics == nil {
 		e.metrics = obs.New()
@@ -123,11 +127,17 @@ func New(opts Options) *Enqueuer {
 	if e.nowFn == nil {
 		e.nowFn = time.Now
 	}
+	if e.pause == nil {
+		e.pause = pause.New(e.metrics, e.logger)
+	}
 	return e
 }
 
 // Enqueue runs the shared path for one candidate work.
 func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
+	if e.pause.Paused() {
+		return OutcomeSkipped, nil
+	}
 	if _, err := e.store.VersionByMovieID(ctx, c.MovieID); err == nil {
 		e.logger.Debug(e.loop+" item already has a version",
 			"loop", e.loop,
@@ -140,16 +150,21 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 		return OutcomeSkipped, fmt.Errorf("%s read version for %s: %w", e.loop, c.MovieID, err)
 	}
 
+	if e.pause.Paused() {
+		return OutcomeSkipped, nil
+	}
 	magnets, err := e.javdb.Magnets(ctx, c.MovieID)
 	if err != nil {
 		e.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
-		e.logger.Error(e.loop+" read magnets failed",
-			"loop", e.loop,
-			"movie_id", c.MovieID,
-			"number", c.Number,
-			"error_code", appapi.Classify(err),
-			"error", err.Error(),
-		)
+		if !appapi.IsAuthError(err) {
+			e.logger.Error(e.loop+" read magnets failed",
+				"loop", e.loop,
+				"movie_id", c.MovieID,
+				"number", c.Number,
+				"error_code", appapi.Classify(err),
+				"error", err.Error(),
+			)
+		}
 		return OutcomeSkipped, fmt.Errorf("%s read magnets %s: %w", e.loop, c.MovieID, err)
 	}
 	e.metrics.RecordUpstream("javdb", "ok")
@@ -167,7 +182,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 	source := store.SourceJavDBMagnet
 	infohash := selected.Hash
 	var payload []byte
-	if e.mteam != nil {
+	if e.mteam != nil && !e.pause.Paused() {
 		torrent, err := e.mteam.Resolve(ctx, c.Number)
 		if err != nil {
 			e.logger.Debug(e.loop+" M-Team unavailable; falling back to JavDB magnet",
@@ -245,6 +260,9 @@ func (e *Enqueuer) Enqueue(ctx context.Context, c Candidate) (Outcome, error) {
 // RetryDue retries pending versions owned by this loop whose backoff is due.
 // It returns how many were handed off. maxHandoffs <= 0 means unlimited.
 func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
+	if e.pause.Paused() {
+		return 0, nil
+	}
 	due, err := e.store.ListDuePendingVersions(ctx, e.nowFn())
 	if err != nil {
 		e.logger.Error(e.loop+" list due versions failed", "loop", e.loop, "error", err.Error())
@@ -252,6 +270,9 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 	}
 	handedOff := 0
 	for _, v := range due {
+		if e.pause.Paused() {
+			break
+		}
 		if maxHandoffs > 0 && handedOff >= maxHandoffs {
 			break
 		}
@@ -273,17 +294,22 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 			continue
 		}
 		if v.Source == store.SourceJavDBMagnet {
+			if e.pause.Paused() {
+				break
+			}
 			magnets, err := e.javdb.Magnets(ctx, v.MovieID)
 			if err != nil {
 				e.recordUpstreamError("javdb", err, appapi.IsPermanent(err))
-				e.logger.Error(e.loop+" re-read magnets for retry failed",
-					"loop", e.loop,
-					"movie_id", v.MovieID,
-					"number", task.Number,
-					"infohash", v.Infohash,
-					"error_code", appapi.Classify(err),
-					"error", err.Error(),
-				)
+				if !appapi.IsAuthError(err) {
+					e.logger.Error(e.loop+" re-read magnets for retry failed",
+						"loop", e.loop,
+						"movie_id", v.MovieID,
+						"number", task.Number,
+						"infohash", v.Infohash,
+						"error_code", appapi.Classify(err),
+						"error", err.Error(),
+					)
+				}
 				return handedOff, fmt.Errorf("%s retry magnets %s: %w", e.loop, v.MovieID, err)
 			}
 			e.metrics.RecordUpstream("javdb", "ok")
@@ -307,9 +333,25 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 }
 
 func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number string) (bool, error) {
+	if e.pause.Paused() {
+		return false, nil
+	}
 	alreadyExists, err := e.ensureAdded(ctx, v.Infohash, number, v.Source, v.Payload)
 	if err != nil {
 		e.recordUpstreamError("qbittorrent", err, qbittorrent.IsPermanent(err))
+		if qbittorrent.IsLoginFailure(err) {
+			// Login failure is a transient round-level skip: keep the version
+			// pending with no backoff so the next round probes immediately.
+			e.logger.Warn(e.loop+" qbittorrent login failed; skipping round",
+				"loop", e.loop,
+				"movie_id", v.MovieID,
+				"number", number,
+				"infohash", v.Infohash,
+				"category", e.category,
+				"error", err.Error(),
+			)
+			return false, fmt.Errorf("%s qbittorrent login for %s: %w", e.loop, v.Infohash, err)
+		}
 		if rerr := e.recordAddFailure(ctx, v, number, err); rerr != nil {
 			return false, rerr
 		}
