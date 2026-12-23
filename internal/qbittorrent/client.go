@@ -174,9 +174,61 @@ func (c *Client) AddTorrent(ctx context.Context, infohash string, torrent []byte
 	return interpretAddResponse(status, body)
 }
 
+// addSummary is the JSON body qBittorrent 5.x answers POST /api/v2/torrents/add
+// with, in place of the legacy "Ok." text. The three counts are required so a
+// different JSON shape (the {"success":…} envelope below) never matches here.
+type addSummary struct {
+	AddedTorrentIDs []string `json:"added_torrent_ids"`
+	FailureCount    *int     `json:"failure_count"`
+	PendingCount    *int     `json:"pending_count"`
+	SuccessCount    *int     `json:"success_count"`
+}
+
+func parseAddSummary(trimmed string) (addSummary, bool) {
+	if !strings.HasPrefix(trimmed, "{") {
+		return addSummary{}, false
+	}
+	var s addSummary
+	if json.Unmarshal([]byte(trimmed), &s) != nil {
+		return addSummary{}, false
+	}
+	if s.SuccessCount == nil || s.FailureCount == nil || s.PendingCount == nil {
+		return addSummary{}, false
+	}
+	return s, true
+}
+
 func interpretAddResponse(status int, body string) (bool, error) {
 	trimmed := strings.TrimSpace(body)
 	lower := strings.ToLower(trimmed)
+
+	// qBittorrent 5.x answers a successful add with a JSON summary
+	// {"added_torrent_ids":[…],"failure_count":0,"pending_count":0,
+	// "success_count":1} where older versions answered "Ok.". Parse it before
+	// any substring check: a successful body contains "failure_count", which
+	// the legacy "fail" test below would read as a rejection.
+	if summary, ok := parseAddSummary(trimmed); ok {
+		if status < 200 || status >= 300 {
+			return false, statusError("add", status, trimmed)
+		}
+		if len(summary.AddedTorrentIDs) > 0 || *summary.SuccessCount > 0 {
+			return false, nil
+		}
+		if *summary.FailureCount > 0 {
+			if strings.Contains(lower, "already") || strings.Contains(lower, "exist") {
+				return true, nil
+			}
+			return false, &Error{Op: "add", Status: status, Message: trimmed, Permanent: true}
+		}
+		if *summary.PendingCount > 0 {
+			// Accepted and queued by qBittorrent; nothing to retry.
+			return false, nil
+		}
+		// All counts zero: the request was accepted but nothing was added, which
+		// is how 5.x reports an infohash it already holds.
+		return true, nil
+	}
+
 	if strings.Contains(lower, "already") || strings.Contains(lower, "exist") {
 		return true, nil
 	}
