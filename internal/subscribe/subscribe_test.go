@@ -62,8 +62,8 @@ func newFakeJavDB(t *testing.T) *fakeJavDB {
 		magnets:    map[string][]map[string]any{},
 		details:    map[string]map[string]any{},
 		vocab: []map[string]any{
-			{"id": "8", "name": "精選綜合"},
-			{"id": "10", "name": "4 小時以上作品"},
+			{"id": "8", "name": "精选综合"},
+			{"id": "10", "name": "4小时以上作品"},
 			{"id": "28", "name": "單體作品"},
 		},
 	}

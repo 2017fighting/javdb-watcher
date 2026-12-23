@@ -379,7 +379,7 @@ log:
 
 - C1 一条新订阅第一次跑：`floor_date` 在取数**之前**写入，且等于当天（Asia/Shanghai）。
 - C2 起追日之前的作品一条都不取；已有 task 的作品不重复取数。
-- C3 类別带「精選綜合」或「4 小時以上作品」→ 落 `subscription_skip`，`jw_skipped_total{reason}` 加 1，不建 task。
+- C3 类別带「精选综合」或「4小时以上作品」/「16小时以上作品」→ 落 `subscription_skip`（reason=`compilation` / `long_form`），`jw_skipped_total{reason}` 加 1，不建 task。名字是词表 `?type=0` 在 lang=zh-CN 下的实测值（简化字、无空格；id 8 / 10 / 161，2026-12-23）——繁体或带空格的写法一条也对不上。
 - C4 单人作品（1 位演员）**不因演员数被跳**（这是旧版的 bug，必须有一条测试钉住）。
 - C5 词表读不到 → 这一轮不筛（照常收下），一条 warn，`jw_screen_vocabulary_ok=0`，**不告警**。
 - C6 清单里的作品不受筛子影响（同一部作品两头都出现时，订阅那侧排掉、清单那侧照下）。
