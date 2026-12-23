@@ -35,7 +35,7 @@ mdc-ng：监控 completed/av/，刮削 + 硬链接进 Jellyfin 库
 | 指标 | `/metrics` 于 `:9108`，前缀 `jw_` | #6 |
 | 鉴权 | 无。唯一 HTTP 面是 `/metrics`，不做 HTTPRoute，集群内可达 | #3 #6 |
 | 副本 | **恒为 1**，`strategy: Recreate`。因此**不引入 advisory lock**：两条循环不会有两个实例 | #8 |
-| 依赖 | `pgx` + `goose` + Prometheus 客户端 + 标准库；不引 web 框架、不引 ORM | #8 |
+| 依赖 | `pgx` + `goose` + Prometheus 客户端 + `gopkg.in/yaml.v3` + 标准库；不引 web 框架、不引 ORM | #8 |
 | 迁移起点 | 从 `00001` 起，不接 oh-my-mdc 的编号 | #8 |
 
 ## 3. 领域模型
@@ -86,6 +86,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 | `last_error` | `text NOT NULL DEFAULT ''` | 最近一次失败原因（给人看） |
 | `next_attempt_at` | `timestamptz NULL` | 退避；`NULL` = 立刻可试 |
 | `list_removal_pending` | `bool NOT NULL DEFAULT false` | 清单项待删（只有清单来源会置） |
+| `list_removal_attempts` | `int NOT NULL DEFAULT 0` | 删清单项尝试次数，与加种 `attempts` 分开；退避按它算 |
 | `payload` | `bytea NULL` | **只有私种有**：`.torrent` 字节。磁力形态为 NULL |
 | `created_at` / `updated_at` | `timestamptz NOT NULL DEFAULT now()` | |
 
@@ -137,7 +138,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 | 删清单项 | `POST /api/v1/lists/{id}/movie_actions` | form `name=remove` + `movie_id`。⚠️ `name` 取值**必须是代码常量**：未知/缺失**默认执行 remove**（规格里的头号地雷） |
 | 磁力候选 | `GET /api/v1/movies/{movie_id}/magnets` | **要 token**（匿名 `JWTVerificationError`）。返回的是 **btih-only 投影**：`hash` 恒 40 位 hex，ed2k 被上游剥掉（#2） |
 | 订阅取数 | `GET /api/v1/movies/tags?filter_by=0:a:{actor_id}&sort_by=release&order_by=desc&page=N` | 匿名可读；每页 50；取 3 页（#5） |
-| 作品详情 | `GET /api/v4/movies/{id}` | 只要 `tags`（类別判据）与 `title`（跳过行/日志） |
+| 作品详情 | `GET /api/v4/movies/{id}?from_rankings=false` | 只要 `tags`（类別判据）与 `title`（跳过行/日志）；`from_rankings=false` 照 oh-my-mdc 的请求形状 |
 | 标签词表 | `GET /api/v2/tags?type=0` | 要 token；把类别名反查成 id；进程内缓存，重启重取 |
 
 **磁力候选的形状**（#2 实测，22 部 / 141 行，2026-12-22）：
