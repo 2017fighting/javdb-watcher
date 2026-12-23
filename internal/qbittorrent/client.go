@@ -96,7 +96,12 @@ func (c *Client) Login(ctx context.Context) error {
 		return err
 	}
 	trimmed := strings.TrimSpace(body)
-	if status < 200 || status >= 300 || trimmed != "Ok." {
+	// qBittorrent 5.2.0 answers a successful login with 204 No Content and a
+	// Set-Cookie; older versions answer 200 with body "Ok.". A failed login
+	// is 200 with body "Fails.".
+	succeeded := status >= 200 && status < 300 &&
+		(trimmed == "Ok." || (trimmed == "" && len(cookies) > 0))
+	if !succeeded {
 		// A failed login is a transient dependency failure: the process stays
 		// up and the next round probes again. Startup still exits on it.
 		return &Error{Op: "login", Status: status, Message: trimmed, Permanent: false}

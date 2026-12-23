@@ -168,7 +168,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 
 搬 `internal/qbittorrent` 的登录与加种，删掉 tag 换装、autorun 改写、收编（#8）。
 
-- 登录拿会话 cookie（`SID` / 5.2 起 `QBT_SID_<port>`，名字与值都原样回发）。
+- 登录拿会话 cookie（`SID` / 5.2 起 `QBT_SID_<port>`，名字与值都原样回发）。5.2.0 实测：成功是 **HTTP 204 空 body + Set-Cookie**（老版本是 200 `Ok.`），失败仍是 200 `Fails.`。
 - 加种 `POST /api/v2/torrents/add`：磁力 `urls=`；私种 multipart（`Content-Type: application/x-bittorrent`）。
 - **只传 `category=jav`**：不传 `savepath`、不打 tag、不设 autoTMM。
 - **落点由 qbt 里 `jav` 这个 category 的 `save_path` 决定**，本项目不读、不写、不校验它（#10）。前置条件是它等于 `/media/downloads/completed/av`，由一次性运维动作建立（已完成，`docs/seam.md` 陷阱 1）。**这是本项目明知而不防的静默风险**。
