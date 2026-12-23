@@ -170,6 +170,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 
 - 登录拿会话 cookie（`SID` / 5.2 起 `QBT_SID_<port>`，名字与值都原样回发）。5.2.0 实测：成功是 **HTTP 204 空 body + Set-Cookie**（老版本是 200 `Ok.`），失败仍是 200 `Fails.`。
 - 加种 `POST /api/v2/torrents/add`：磁力 `urls=`；私种 multipart（`Content-Type: application/x-bittorrent`）。
+- 加种响应（5.2.0 实测，2026-12-23）：成功是 **HTTP 200 + JSON** `{"added_torrent_ids":[…],"failure_count":0,"pending_count":0,"success_count":1}`（老版本是 200 `Ok.`），判成功只能看计数（`added_torrent_ids` 非空或 `success_count > 0` / `pending_count > 0`），**不能对 body 做 `fail` 子串匹配**——成功体里就含 `failure_count`（v0.1.2 因此把加种成功误记成 permanent failure）。三个计数全零 = qbt 已持有该 infohash（按「已存在 = 加种成功」）；`failure_count > 0` 才是拒绝。
 - **只传 `category=jav`**：不传 `savepath`、不打 tag、不设 autoTMM。
 - **落点由 qbt 里 `jav` 这个 category 的 `save_path` 决定**，本项目不读、不写、不校验它（#10）。前置条件是它等于 `/media/downloads/completed/av`，由一次性运维动作建立（已完成，`docs/seam.md` 陷阱 1）。**这是本项目明知而不防的静默风险**。
 - **qbt 回「这个 infohash 已经在了」= 加种成功**：不补 category、不改 savepath、不碰别人的种子，记一条 info（#8）。
