@@ -88,6 +88,27 @@ docker run -d --name "$mock" --network "$net" \
 mock_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$mock")"
 [ -n "$mock_ip" ] || fail "mock upstream container has no IP"
 
+mock_ready=0
+for _ in $(seq 1 60); do
+  if [ "$(docker inspect -f '{{.State.Running}}' "$mock" 2>/dev/null || echo false)" != "true" ]; then
+    docker logs "$mock" >&2 || true
+    fail "mock upstream container exited before listening"
+  fi
+  if docker exec "$mock" python3 -c '
+import socket, sys
+for port in (443, 8082):
+    try:
+        socket.create_connection(("127.0.0.1", port), 0.5).close()
+    except OSError:
+        sys.exit(1)
+' >/dev/null 2>&1; then
+    mock_ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$mock_ready" -eq 1 ] || { docker logs "$mock" >&2 || true; fail "mock upstream did not start listening"; }
+
 cat > "$tmp/config.yaml" <<EOF
 javdb:
   list_id: k4EVE4
@@ -110,21 +131,23 @@ docker run -d --name "$app" --network "$net" \
   -e "JW_DATABASE_URL=postgres://postgres:verify@postgres:5432/app?sslmode=disable" \
   "$image" >/dev/null
 
-host_port="$(docker port "$app" 9108/tcp | head -1 | sed 's/.*://')"
-[ -n "$host_port" ] || fail "no published port for 9108/tcp"
-
+host_port=""
 ready=0
 for _ in $(seq 1 60); do
   if [ "$(docker inspect -f '{{.State.Running}}' "$app" 2>/dev/null || echo false)" != "true" ]; then
     docker logs "$app" >&2 || true
     fail "container exited before serving /metrics"
   fi
-  if curl -fsS "http://127.0.0.1:${host_port}/metrics" -o "$tmp/metrics.txt" 2>/dev/null; then
+  if [ -z "$host_port" ]; then
+    host_port="$(docker port "$app" 9108/tcp 2>/dev/null | head -1 | sed 's/.*://' || true)"
+  fi
+  if [ -n "$host_port" ] && curl -fsS "http://127.0.0.1:${host_port}/metrics" -o "$tmp/metrics.txt" 2>/dev/null; then
     ready=1
     break
   fi
   sleep 1
 done
+[ -n "$host_port" ] || { docker logs "$app" >&2 || true; fail "no published port for 9108/tcp"; }
 if [ "$ready" -ne 1 ]; then
   docker logs "$app" >&2 || true
   fail "/metrics did not become scrapeable on 9108"
