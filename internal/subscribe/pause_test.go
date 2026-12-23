@@ -28,7 +28,7 @@ func countErrorLinesSubscribe(lines []map[string]any) int {
 
 func TestSubscriptionTokenInvalidPausesSharedLoopsOnce(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	shared := pause.New(fx.metrics, fx.logger)
 	fx.opts.Pause = shared
 	fx.restartLoop()
@@ -120,7 +120,7 @@ func (s *failingSubscribeStore) UpsertSubscription(ctx context.Context, actressA
 
 func TestSubscriptionPostgresTransientSkipRecoversNextRoundWithoutPause(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fs := &failingSubscribeStore{Store: fx.store, failUpsert: 1}
 	fx.opts.Store = fs
 	fx.restartLoop()
@@ -160,7 +160,7 @@ func TestSubscriptionPostgresTransientSkipRecoversNextRoundWithoutPause(t *testi
 
 func TestSubscriptionAllDetailsFailSkipsRoundThenRecovers(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA",
 		[]map[string]string{
 			{"id": "movieA", "number": "ABC-001", "release_date": "2026-12-22"},
@@ -206,7 +206,7 @@ func TestSubscriptionAllDetailsFailSkipsRoundThenRecovers(t *testing.T) {
 
 func TestSubscriptionPartialDetailFailureStillCompletesRound(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA",
 		[]map[string]string{
 			{"id": "movieA", "number": "ABC-001", "release_date": "2026-12-22"},

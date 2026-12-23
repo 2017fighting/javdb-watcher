@@ -21,14 +21,14 @@ const (
 	maxRedirects       = 10
 )
 
-type client struct {
+type session struct {
 	baseURL  string
 	apiKey   string
 	http     *http.Client
 	observer func(string)
 }
 
-func (c *client) observe(err error) {
+func (c *session) observe(err error) {
 	if c.observer == nil {
 		return
 	}
@@ -43,7 +43,7 @@ func (c *client) observe(err error) {
 	c.observer(result)
 }
 
-func (c *client) search(ctx context.Context, keyword string, pageSize int) ([]Hit, error) {
+func (c *session) search(ctx context.Context, keyword string, pageSize int) ([]Hit, error) {
 	payload, err := json.Marshal(map[string]any{
 		"mode":       "adult",
 		"keyword":    keyword,
@@ -68,13 +68,12 @@ func (c *client) search(ctx context.Context, keyword string, pageSize int) ([]Hi
 			SizeBytes: size,
 			Seeders:   seeders,
 			Discount:  row.Status.Discount,
-			Labels:    row.LabelsNew,
 		})
 	}
 	return hits, nil
 }
 
-func (c *client) download(ctx context.Context, id string) ([]byte, error) {
+func (c *session) download(ctx context.Context, id string) ([]byte, error) {
 	form := url.Values{"id": {id}}
 	var link string
 	if err := c.do(ctx, "/api/torrent/genDlToken",
@@ -87,13 +86,13 @@ func (c *client) download(ctx context.Context, id string) ([]byte, error) {
 	return c.fetch(ctx, link)
 }
 
-func (c *client) fetch(ctx context.Context, rawURL string) ([]byte, error) {
+func (c *session) fetch(ctx context.Context, rawURL string) ([]byte, error) {
 	raw, err := c.fetchOnce(ctx, rawURL)
 	c.observe(err)
 	return raw, err
 }
 
-func (c *client) fetchOnce(ctx context.Context, rawURL string) ([]byte, error) {
+func (c *session) fetchOnce(ctx context.Context, rawURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, protocolError("download", "构造取种子的请求失败: "+err.Error(), err)
@@ -130,13 +129,13 @@ func (c *client) fetchOnce(ctx context.Context, rawURL string) ([]byte, error) {
 	return raw, nil
 }
 
-func (c *client) do(ctx context.Context, path, contentType string, body io.Reader, out any) error {
+func (c *session) do(ctx context.Context, path, contentType string, body io.Reader, out any) error {
 	err := c.post(ctx, path, contentType, body, out)
 	c.observe(err)
 	return err
 }
 
-func (c *client) post(ctx context.Context, path, contentType string, body io.Reader, out any) error {
+func (c *session) post(ctx context.Context, path, contentType string, body io.Reader, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base()+path, body)
 	if err != nil {
 		return protocolError(path, "构造请求失败: "+err.Error(), err)
@@ -174,7 +173,7 @@ func (c *client) post(ctx context.Context, path, contentType string, body io.Rea
 	return nil
 }
 
-func (c *client) setHeaders(req *http.Request, contentType string) {
+func (c *session) setHeaders(req *http.Request, contentType string) {
 	req.Header.Set("x-api-key", c.apiKey)
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
@@ -224,11 +223,11 @@ func classifyEnvelope(raw []byte, op string) error {
 	}
 }
 
-func (c *client) base() string {
+func (c *session) base() string {
 	return strings.TrimRight(c.baseURL, "/")
 }
 
-func (c *client) apiHost() string {
+func (c *session) apiHost() string {
 	parsed, err := url.Parse(c.base())
 	if err != nil {
 		return ""
@@ -244,13 +243,13 @@ func stripCredentialFor(req *http.Request, apiHost string) {
 	req.Header.Del("Origin")
 }
 
-func (c *client) apiClient() *http.Client {
+func (c *session) apiClient() *http.Client {
 	cp := c.baseClient()
 	cp.CheckRedirect = noRedirect
 	return cp
 }
 
-func (c *client) cdnClient() *http.Client {
+func (c *session) cdnClient() *http.Client {
 	cp := c.baseClient()
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxRedirects {
@@ -262,7 +261,7 @@ func (c *client) cdnClient() *http.Client {
 	return cp
 }
 
-func (c *client) baseClient() *http.Client {
+func (c *session) baseClient() *http.Client {
 	if c.http != nil {
 		cp := *c.http
 		if cp.Timeout == 0 {
@@ -282,11 +281,10 @@ type searchData struct {
 }
 
 type searchRow struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Size      string   `json:"size"`
-	LabelsNew []string `json:"labelsNew"`
-	Status    struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Size   string `json:"size"`
+	Status struct {
 		Seeders  string `json:"seeders"`
 		Discount string `json:"discount"`
 	} `json:"status"`

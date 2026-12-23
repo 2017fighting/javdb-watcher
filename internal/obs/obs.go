@@ -174,13 +174,9 @@ func (m *Metrics) SetDryRun(dryRun bool) {
 	m.DryRun.Set(0)
 }
 
-// SetPaused records terminal pause state for a reason.
-func (m *Metrics) SetPaused(reason string, paused bool) {
-	if paused {
-		m.Paused.WithLabelValues(reason).Set(1)
-		return
-	}
-	m.Paused.WithLabelValues(reason).Set(0)
+// SetPaused records that the process entered terminal pause for a reason.
+func (m *Metrics) SetPaused(reason string) {
+	m.Paused.WithLabelValues(reason).Set(1)
 }
 
 // RecordLoopSuccess sets the last-success timestamp for a loop.

@@ -22,9 +22,10 @@ CREATE TABLE version (
     state                 text NOT NULL CHECK (state IN ('pending', 'handed_off', 'failed')),
     attempts              integer NOT NULL DEFAULT 0,
     last_error            text NOT NULL DEFAULT '',
-    next_attempt_at       timestamptz NULL,
-    list_removal_pending  boolean NOT NULL DEFAULT false,
-    payload               bytea NULL,
+    next_attempt_at              timestamptz NULL,
+    list_removal_pending         boolean NOT NULL DEFAULT false,
+    list_removal_attempts        integer NOT NULL DEFAULT 0,
+    payload                      bytea NULL,
     created_at            timestamptz NOT NULL DEFAULT now(),
     updated_at            timestamptz NOT NULL DEFAULT now()
 );

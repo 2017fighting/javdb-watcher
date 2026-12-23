@@ -5,8 +5,6 @@ import (
 	"embed"
 	"errors"
 	"fmt"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -112,19 +110,4 @@ func migrate(ctx context.Context, dsn string) error {
 // Close releases the connection pool.
 func (s *Store) Close() {
 	s.pool.Close()
-}
-
-// DSNSearchPath returns dsn with search_path set to schema, for per-test schemas.
-func DSNSearchPath(dsn, schema string) (string, error) {
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			return "", err
-		}
-		q := u.Query()
-		q.Set("search_path", schema)
-		u.RawQuery = q.Encode()
-		return u.String(), nil
-	}
-	return dsn + " search_path=" + schema, nil
 }

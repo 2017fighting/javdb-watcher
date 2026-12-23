@@ -3,6 +3,7 @@ package loopops
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"time"
 
@@ -10,6 +11,32 @@ import (
 	"github.com/2017fighting/javdb-watcher/internal/obs"
 	"github.com/2017fighting/javdb-watcher/internal/pause"
 )
+
+// Deps holds the process-wide collaborators shared by the loop constructors.
+type Deps struct {
+	Metrics *obs.Metrics
+	Logger  *slog.Logger
+	Now     func() time.Time
+	Pause   *pause.Controller
+}
+
+// WithDefaults fills every nil collaborator so callers and tests may pass only
+// what they care about.
+func (d Deps) WithDefaults() Deps {
+	if d.Metrics == nil {
+		d.Metrics = obs.New()
+	}
+	if d.Logger == nil {
+		d.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Pause == nil {
+		d.Pause = pause.New(d.Metrics, d.Logger)
+	}
+	return d
+}
 
 const (
 	backoffBase = time.Minute

@@ -47,13 +47,6 @@ type DeviceManager struct {
 // NewDeviceManager 返回一台尚未登记的设备。
 func NewDeviceManager() *DeviceManager { return &DeviceManager{} }
 
-// StaticDevice 返回一台预置凭据的设备管理器：它不再登记。
-//
-// 给测试与显式注入用（测试的 HTTP fake 不必实现 /api/v2/devices）。
-func StaticDevice(device Device) *DeviceManager {
-	return &DeviceManager{device: device, valid: device.ID != "" && device.Secret != ""}
-}
-
 // Credentials 返回可用设备凭据；尚未登记时调用 register 并把结果记住。
 //
 // 并发调用共享同一次登记：先到者登记，其余等它的结果（等的人可以在自己的 ctx

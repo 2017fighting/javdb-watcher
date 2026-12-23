@@ -5,14 +5,12 @@ import "time"
 
 // Candidate is one magnet candidate as returned by the JavDB magnets API.
 type Candidate struct {
-	Name       string `json:"name"`
-	Hash       string `json:"hash"`
-	Size       int64  `json:"size"`
-	CNSub      bool   `json:"cnsub"`
-	HD         bool   `json:"hd"`
-	FilesCount int    `json:"files_count"`
-	CreatedAt  string `json:"created_at"`
-	PikPakURL  string `json:"pikpak_url"`
+	Name      string
+	Hash      string
+	Size      int64
+	CNSub     bool
+	HD        bool
+	CreatedAt time.Time
 }
 
 // Select returns the best candidate whose hash is a 40-character lowercase
@@ -20,23 +18,20 @@ type Candidate struct {
 // created_at; a full tie keeps the earliest candidate in input order.
 func Select(candidates []Candidate) (Candidate, bool) {
 	var best Candidate
-	var bestCreatedAt time.Time
 	found := false
 	for _, candidate := range candidates {
 		if !validHash(candidate.Hash) {
 			continue
 		}
-		createdAt := parseCreatedAt(candidate.CreatedAt)
-		if !found || better(candidate, createdAt, best, bestCreatedAt) {
+		if !found || better(candidate, best) {
 			best = candidate
-			bestCreatedAt = createdAt
 			found = true
 		}
 	}
 	return best, found
 }
 
-func better(a Candidate, aCreatedAt time.Time, b Candidate, bCreatedAt time.Time) bool {
+func better(a, b Candidate) bool {
 	if a.CNSub != b.CNSub {
 		return a.CNSub
 	}
@@ -46,16 +41,7 @@ func better(a Candidate, aCreatedAt time.Time, b Candidate, bCreatedAt time.Time
 	if a.Size != b.Size {
 		return a.Size > b.Size
 	}
-	return aCreatedAt.After(bCreatedAt)
-}
-
-func parseCreatedAt(value string) time.Time {
-	for _, layout := range []string{"2006-01-02", "01/02/2006"} {
-		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed
-		}
-	}
-	return time.Time{}
+	return a.CreatedAt.After(b.CreatedAt)
 }
 
 func validHash(hash string) bool {

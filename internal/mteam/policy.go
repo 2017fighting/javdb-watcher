@@ -22,26 +22,6 @@ type Hit struct {
 	Seeders int
 	// Discount 是折扣标记（FREE / PERCENT_50 / …，空串表示没有折扣）。
 	Discount string
-	// Labels 是 labelsNew 原样；中字判断只看这里。
-	Labels []string
-}
-
-// Label 是这条候选的 best-effort 展示标签：labelsNew 里有「中字」就是「中文」。
-func (h Hit) Label() string {
-	if h.HasChineseSubtitle() {
-		return LabelChinese
-	}
-	return ""
-}
-
-// HasChineseSubtitle 报告 labelsNew 里有没有「中字」。
-func (h Hit) HasChineseSubtitle() bool {
-	for _, label := range h.Labels {
-		if strings.Contains(label, "中字") {
-			return true
-		}
-	}
-	return false
 }
 
 // SelectHit 按本文件的确定性裁决顺序（seeders 降序 → 折扣 FREE 优先 → 体积降序 → id 升序）

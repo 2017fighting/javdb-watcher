@@ -499,8 +499,8 @@ var (
 func TestSubscriptionRoundWritesFloorBeforeFetchAndDisablesRemovedYAML(t *testing.T) {
 	ctx := context.Background()
 	fx := newFixture(t, 10,
-		config.Subscription{ID: "actorA", Note: "old note"},
-		config.Subscription{ID: "actorB", Note: "B note"},
+		config.Subscription{ActressActorID: "actorA", Note: "old note"},
+		config.Subscription{ActressActorID: "actorB", Note: "B note"},
 	)
 	// 2026-12-22T16:30Z is 2026-12-23 00:30 in Asia/Shanghai.
 	fx.setNow(time.Date(2026, 12, 22, 16, 30, 0, 0, time.UTC))
@@ -549,7 +549,7 @@ func TestSubscriptionRoundWritesFloorBeforeFetchAndDisablesRemovedYAML(t *testin
 
 	// Next Shanghai day: update one note, remove actorB from yaml.
 	fx.setNow(time.Date(2026, 12, 23, 16, 30, 0, 0, time.UTC)) // 2026-12-24 00:30 Shanghai
-	fx.setSubscriptions(config.Subscription{ID: "actorA", Note: "new note"})
+	fx.setSubscriptions(config.Subscription{ActressActorID: "actorA", Note: "new note"})
 	if err := fx.loop.Round(ctx); err != nil {
 		t.Fatalf("Round 2: %v", err)
 	}
@@ -587,7 +587,7 @@ func TestSubscriptionRoundWritesFloorBeforeFetchAndDisablesRemovedYAML(t *testin
 
 func TestSubscriptionRoundFiltersByFloorAndExistingRecordsAndRechecksNoMagnet(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	sub, err := fx.store.UpsertSubscription(ctx, "actorA", "A",
 		time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), true)
 	if err != nil {
@@ -709,8 +709,8 @@ func TestSubscriptionRoundFiltersByFloorAndExistingRecordsAndRechecksNoMagnet(t 
 func TestSubscriptionRoundHandsOffWithOwnBudgetSourceAndSummary(t *testing.T) {
 	ctx := context.Background()
 	fx := newFixture(t, 2,
-		config.Subscription{ID: "actorA", Note: "A"},
-		config.Subscription{ID: "actorB", Note: "B"},
+		config.Subscription{ActressActorID: "actorA", Note: "A"},
+		config.Subscription{ActressActorID: "actorB", Note: "B"},
 	)
 	fx.javdb.setActorPages("actorA",
 		[]map[string]string{

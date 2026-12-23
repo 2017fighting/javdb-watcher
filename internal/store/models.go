@@ -22,17 +22,18 @@ type Task struct {
 }
 
 type Version struct {
-	Infohash           string
-	MovieID            string
-	Source             string
-	State              string
-	Attempts           int
-	LastError          string
-	NextAttemptAt      *time.Time
-	ListRemovalPending bool
-	Payload            []byte
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	Infohash            string
+	MovieID             string
+	Source              string
+	State               string
+	Attempts            int
+	LastError           string
+	NextAttemptAt       *time.Time
+	ListRemovalPending  bool
+	ListRemovalAttempts int
+	Payload             []byte
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 type Subscription struct {

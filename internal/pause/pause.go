@@ -90,7 +90,7 @@ func (c *Controller) Trigger(loop, reason string, err error) bool {
 	c.reason = reason
 	c.mu.Unlock()
 
-	c.metrics.SetPaused(reason, true)
+	c.metrics.SetPaused(reason)
 	attrs := []any{"loop", loop, "reason", reason, "paused", true}
 	if err != nil {
 		attrs = append(attrs, "error", err.Error(), "error_code", appapi.Classify(err))

@@ -107,7 +107,7 @@ log:
 	if len(errs) != 0 {
 		t.Fatalf("unexpected validation errors: %+v", errs)
 	}
-	if len(cfg.Subscriptions) != 1 || cfg.Subscriptions[0] != (Subscription{ID: "EvkJ", Note: "佳苗るか"}) {
+	if len(cfg.Subscriptions) != 1 || cfg.Subscriptions[0] != (Subscription{ActressActorID: "EvkJ", Note: "佳苗るか"}) {
 		t.Errorf("subscriptions = %+v", cfg.Subscriptions)
 	}
 	if cfg.QBT != (QBTConfig{URL: "https://qbittorrent.example:8443", Username: "admin", Category: "jav-custom"}) {

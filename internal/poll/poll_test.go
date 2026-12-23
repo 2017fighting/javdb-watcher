@@ -52,14 +52,16 @@ type fakeJavDB struct {
 	removeFailures     int
 	listFailures       int
 	magnetAuthFailures int
+	magnetFailures     map[string]int
 	requests           []recorded
 }
 
 func newFakeJavDB(t *testing.T) *fakeJavDB {
 	t.Helper()
 	f := &fakeJavDB{
-		items:   map[int][]map[string]string{},
-		magnets: map[string][]map[string]any{},
+		items:          map[int][]map[string]string{},
+		magnets:        map[string][]map[string]any{},
+		magnetFailures: map[string]int{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -79,6 +81,12 @@ func (f *fakeJavDB) setMagnets(movieID string, rows ...map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.magnets[movieID] = rows
+}
+
+func (f *fakeJavDB) setMagnetFailures(movieID string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.magnetFailures[movieID] = n
 }
 
 func (f *fakeJavDB) setRemoveFailures(n int) {
@@ -172,6 +180,12 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		movieID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/movies/"), "/magnets")
+		if f.magnetFailures[movieID] > 0 {
+			f.magnetFailures[movieID]--
+			f.mu.Unlock()
+			http.Error(w, "magnets upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		rows := append([]map[string]any(nil), f.magnets[movieID]...)
 		f.mu.Unlock()
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"magnets": rows}})
@@ -420,6 +434,39 @@ var (
 	hashA = strings.Repeat("a", 40)
 	hashB = strings.Repeat("b", 40)
 )
+
+func TestPollMagnetReadFailureSkipsItemAndContinuesRound(t *testing.T) {
+	fx := newFixture(t, 10)
+	fx.javdb.setItems(
+		[]map[string]string{
+			{"id": "movieBad", "number": "BAD-001"},
+			{"id": "movieGood", "number": "GOOD-001"},
+		},
+		[]map[string]string{},
+	)
+	fx.javdb.setMagnetFailures("movieBad", 1)
+	fx.javdb.setMagnets("movieGood", validMagnet(hashA, true, true, 100, "2026-12-22"))
+
+	if err := fx.loop.Round(context.Background()); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	if _, err := fx.store.VersionByMovieID(context.Background(), "movieBad"); err != store.ErrNotFound {
+		t.Errorf("movieBad version err = %v, want ErrNotFound", err)
+	}
+	v, err := fx.store.VersionByMovieID(context.Background(), "movieGood")
+	if err != nil {
+		t.Fatalf("movieGood version: %v", err)
+	}
+	if v.State != store.StateHandedOff {
+		t.Errorf("movieGood state = %s, want handed_off", v.State)
+	}
+	if got := testutil.ToFloat64(fx.metrics.UpstreamRequests.WithLabelValues("javdb", "transient")); got != 1 {
+		t.Errorf("javdb transient upstream requests = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(fx.metrics.LoopIterations.WithLabelValues("poll", "ok")); got != 1 {
+		t.Errorf("poll ok iterations = %v, want 1", got)
+	}
+}
 
 func TestPollRoundHandsOffMagnetAndWaitsForMissingOne(t *testing.T) {
 	fx := newFixture(t, 10)
@@ -1343,6 +1390,43 @@ func TestListRemovalNeverSendsRequestBeforeHandoffState(t *testing.T) {
 	}
 	if v.State != store.StatePending || !v.ListRemovalPending {
 		t.Fatalf("pending version changed: %+v", v)
+	}
+}
+
+func TestListRemovalBackoffDoesNotConsumeAddAttempts(t *testing.T) {
+	fx := newFixture(t, 10)
+	ctx := context.Background()
+	if _, _, err := fx.store.CreateTaskIfAbsent(ctx, "movieA", "ABC-001", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.CreateVersion(ctx, store.Version{
+		Infohash: hashA,
+		MovieID:  "movieA",
+		Source:   store.SourceJavDBMagnet,
+		State:    store.StatePending,
+		Attempts: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.UpdateVersionHandedOff(ctx, hashA, true); err != nil {
+		t.Fatal(err)
+	}
+	fx.javdb.setRemoveFailures(1)
+	if err := fx.loop.Round(ctx); err != nil {
+		t.Fatalf("Round: %v", err)
+	}
+	got, err := fx.store.GetVersion(ctx, hashA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Attempts != 3 {
+		t.Errorf("attempts after removal failure = %d, want 3 (add attempts untouched)", got.Attempts)
+	}
+	if got.ListRemovalAttempts != 1 {
+		t.Errorf("list_removal_attempts = %d, want 1", got.ListRemovalAttempts)
+	}
+	if got.NextAttemptAt == nil || got.NextAttemptAt.Sub(fixedNow) != time.Minute {
+		t.Errorf("first removal backoff = %v, want 1m", got.NextAttemptAt)
 	}
 }
 

@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,21 @@ import (
 
 	"github.com/2017fighting/javdb-watcher/internal/store"
 )
+
+// dsnSearchPath returns dsn with search_path set to schema, for per-test schemas.
+func dsnSearchPath(dsn, schema string) (string, error) {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", err
+		}
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	return dsn + " search_path=" + schema, nil
+}
 
 // BaseDSN returns the real Postgres DSN used by tests. Tests never fake the
 // database; if no server is reachable they fail.
@@ -50,7 +67,7 @@ func createSchema() (admin *pgxpool.Pool, schema, dsn string, cleanup func(), er
 		admin.Close()
 		return nil, "", "", nil, fmt.Errorf("create test schema: %w", err)
 	}
-	dsn, err = store.DSNSearchPath(base, schema)
+	dsn, err = dsnSearchPath(base, schema)
 	if err != nil {
 		_, _ = admin.Exec(context.Background(), fmt.Sprintf(`DROP SCHEMA IF EXISTS "%s" CASCADE`, schema))
 		admin.Close()

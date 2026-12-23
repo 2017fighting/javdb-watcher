@@ -24,8 +24,8 @@ type JavDBConfig struct {
 }
 
 type Subscription struct {
-	ID   string
-	Note string
+	ActressActorID string
+	Note           string
 }
 
 type QBTConfig struct {
@@ -248,7 +248,7 @@ func parseConfig(root *yaml.Node, cfg *Config) []ValidationError {
 				var sub Subscription
 				if v, ok := mappingValue(item, "id"); ok && !isNullNode(v) {
 					if s, ok := parseString(v, itemField+".id", &errs); ok {
-						sub.ID = s
+						sub.ActressActorID = s
 					}
 				}
 				if v, ok := mappingValue(item, "note"); ok && !isNullNode(v) {
@@ -375,18 +375,18 @@ func validateConfig(cfg *Config, errs []ValidationError) []ValidationError {
 	seenIDs := map[string]int{}
 	for i, sub := range cfg.Subscriptions {
 		field := fmt.Sprintf("subscriptions[%d].id", i)
-		if sub.ID == "" {
+		if sub.ActressActorID == "" {
 			add(field, "is required")
 			continue
 		}
-		if !idPattern.MatchString(sub.ID) {
+		if !idPattern.MatchString(sub.ActressActorID) {
 			add(field, "must match ^[A-Za-z0-9_-]{1,32}$")
 			continue
 		}
-		if first, ok := seenIDs[sub.ID]; ok {
+		if first, ok := seenIDs[sub.ActressActorID]; ok {
 			add(field, fmt.Sprintf("duplicate subscription id (first at subscriptions[%d].id)", first))
 		} else {
-			seenIDs[sub.ID] = i
+			seenIDs[sub.ActressActorID] = i
 		}
 	}
 

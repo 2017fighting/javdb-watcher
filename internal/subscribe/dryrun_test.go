@@ -109,7 +109,7 @@ func TestSubscriptionRoundDryRunZeroWritesIncludingFloorAndSkipAndInfoLogs(t *te
 	var logBuf bytes.Buffer
 	clock := fixedNow
 	loop := subscribe.New(subscribe.Options{
-		Subscriptions: []config.Subscription{{ID: "EvkJ", Note: "佳苗るか"}},
+		Subscriptions: []config.Subscription{{ActressActorID: "EvkJ", Note: "佳苗るか"}},
 		Category:      "jav",
 		MaxPerRound:   10,
 		DryRun:        true,

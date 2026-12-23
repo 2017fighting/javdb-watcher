@@ -2,7 +2,22 @@
 
 把 JavDB「想看」清单与女优订阅里的番号，变成 qBittorrent 里一条已经在下的种子——然后就不管了。
 
-**代码还没有，规格有了。** [`docs/spec.md`](docs/spec.md) 是这条路走到头时写下的 build-ready 规格（每条裁决都标了来源票），可以拿去 `/to-tickets`。地图本身在 `wayfinder:map` 那张 issue 上——它是进度真相，规格是终点产物。
+v1 已按 [`docs/spec.md`](docs/spec.md) 实现：单二进制、Postgres、两条循环与 `/metrics`。规格里每条裁决都标了来源票，测试按 §12 的验收清单钉住行为。地图本身在 `wayfinder:map` 那张 issue 上——它是进度真相，规格是终点产物。
+
+## 本地检查
+
+```sh
+make check-local   # gofmt + go vet + go test -race
+```
+
+测试连真实 Postgres，不 mock 数据库。默认 DSN 是 `postgres://postgres@127.0.0.1:5433/app?sslmode=disable`；要么在 5433 起一个库，要么设置 `JW_TEST_DATABASE_URL`。例如：
+
+```sh
+docker run -d --name javdb-watcher-test-pg -p 127.0.0.1:5433:5432 \
+  -e POSTGRES_DB=app -e POSTGRES_USER=postgres -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18-alpine
+```
+
+配置示例见 [`config.example.yaml`](config.example.yaml)；秘密只走环境变量。
 
 ## 这一刀切在哪
 

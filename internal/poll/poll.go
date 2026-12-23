@@ -4,7 +4,6 @@ package poll
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"time"
 
@@ -98,19 +97,8 @@ func New(opts Options) *Loop {
 		logger:      opts.Logger,
 		nowFn:       opts.Now,
 	}
-	if l.metrics == nil {
-		l.metrics = obs.New()
-	}
-	if l.logger == nil {
-		l.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if l.nowFn == nil {
-		l.nowFn = time.Now
-	}
-	l.pause = opts.Pause
-	if l.pause == nil {
-		l.pause = pause.New(l.metrics, l.logger)
-	}
+	deps := loopops.Deps{Metrics: l.metrics, Logger: l.logger, Now: l.nowFn, Pause: opts.Pause}.WithDefaults()
+	l.metrics, l.logger, l.nowFn, l.pause = deps.Metrics, deps.Logger, deps.Now, deps.Pause
 	l.enqueuer = enqueue.New(enqueue.Options{
 		Loop:               loopName,
 		ListRemovalPending: true,
@@ -148,7 +136,6 @@ func (l *Loop) round(ctx context.Context) error {
 	if err := l.processListRemovals(ctx); err != nil {
 		return err
 	}
-	l.refreshRemovalBacklog(ctx)
 
 	items, err := l.javdb.AllListItems(ctx, l.listID)
 	if err != nil {
@@ -162,7 +149,13 @@ func (l *Loop) round(ctx context.Context) error {
 			l.pause.Trigger(loopName, pause.ReasonListGone, pauseErr)
 			return pauseErr
 		}
-		l.logger.Error("poll read list failed", "loop", loopName, "error_code", appapi.Classify(err), "error", err.Error(), "consecutive_failures", l.listErrors)
+		l.logger.Error("poll read list failed",
+			"loop", loopName,
+			"error_code", appapi.Classify(err),
+			"error", err.Error(),
+			"consecutive_failures", l.listErrors,
+			"dry_run", l.dryRun,
+		)
 		return fmt.Errorf("poll read list: %w", err)
 	}
 	l.listErrors = 0
@@ -203,6 +196,7 @@ func (l *Loop) round(ctx context.Context) error {
 		"seen", seen,
 		"handed_off", handedOff,
 		"waiting_for_magnet", waitingForMagnet,
+		"skipped", 0,
 		"dry_run", l.dryRun,
 	)
 	return nil
@@ -230,7 +224,11 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 	}
 	versions, err := l.store.ListDueListRemovals(ctx, l.nowFn())
 	if err != nil {
-		l.logger.Error("poll list due removals failed", "loop", loopName, "error", err.Error())
+		l.logger.Error("poll list due removals failed",
+			"loop", loopName,
+			"dry_run", l.dryRun,
+			"error", err.Error(),
+		)
 		return fmt.Errorf("poll list due removals: %w", err)
 	}
 	for _, v := range versions {
@@ -251,12 +249,13 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 			if appapi.IsAuthError(err) {
 				return fmt.Errorf("poll remove list item %s: %w", v.MovieID, err)
 			}
-			next := l.nowFn().Add(loopops.Backoff(v.Attempts + 1))
+			next := l.nowFn().Add(loopops.Backoff(v.ListRemovalAttempts + 1))
 			if _, recErr := l.store.RecordListRemovalFailure(ctx, v.Infohash, err.Error(), next); recErr != nil {
 				l.logger.Error("poll record list removal failure failed",
 					"loop", loopName,
 					"movie_id", v.MovieID,
 					"infohash", v.Infohash,
+					"dry_run", l.dryRun,
 					"error", recErr.Error(),
 				)
 				return fmt.Errorf("poll record list removal failure %s: %w", v.Infohash, recErr)
@@ -265,8 +264,9 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 				"loop", loopName,
 				"movie_id", v.MovieID,
 				"infohash", v.Infohash,
-				"attempt", v.Attempts+1,
+				"attempt", v.ListRemovalAttempts+1,
 				"error_code", appapi.Classify(err),
+				"dry_run", l.dryRun,
 				"error", err.Error(),
 			)
 			continue
@@ -277,6 +277,7 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 				"loop", loopName,
 				"movie_id", v.MovieID,
 				"infohash", v.Infohash,
+				"dry_run", l.dryRun,
 				"error", err.Error(),
 			)
 			return fmt.Errorf("poll clear list removal %s: %w", v.Infohash, err)
@@ -285,16 +286,8 @@ func (l *Loop) processListRemovals(ctx context.Context) error {
 			"loop", loopName,
 			"movie_id", v.MovieID,
 			"infohash", v.Infohash,
+			"dry_run", l.dryRun,
 		)
 	}
 	return nil
-}
-
-func (l *Loop) refreshRemovalBacklog(ctx context.Context) {
-	removals, err := l.store.CountListRemovalsPending(ctx)
-	if err != nil {
-		l.logger.Warn("poll removal backlog failed", "loop", loopName, "error", err.Error())
-		return
-	}
-	l.metrics.ListRemovalsPending.Set(float64(removals))
 }

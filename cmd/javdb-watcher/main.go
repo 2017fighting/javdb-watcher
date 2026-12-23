@@ -154,52 +154,23 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	}, 0
 }
 
-// loopTicker is the minimal ticker surface the runtime loops need. Tests
-// inject a manual clock so they can advance an explicit tick without sleeping.
-type loopTicker interface {
-	Chan() <-chan time.Time
-	Stop()
-}
-
-type loopClock interface {
-	NewTicker(time.Duration) loopTicker
-}
-
-type wallClock struct{}
-
-type wallTicker struct{ t *time.Ticker }
-
-func (t wallTicker) Chan() <-chan time.Time { return t.t.C }
-func (t wallTicker) Stop()                  { t.t.Stop() }
-
-func (wallClock) NewTicker(d time.Duration) loopTicker {
-	return wallTicker{t: time.NewTicker(d)}
-}
-
 type runtimeApp struct {
 	*app
-	pollLoop          *poll.Loop
-	subscribeLoop     *subscribe.Loop
-	server            *http.Server
-	listener          net.Listener
-	ctx               context.Context
-	cancel            context.CancelFunc
-	wg                sync.WaitGroup
-	clock             loopClock
-	onRoundDone       func(loop string)
-	pollLoopDone      chan struct{}
-	subscribeLoopDone chan struct{}
+	pollLoop      *poll.Loop
+	subscribeLoop *subscribe.Loop
+	server        *http.Server
+	listener      net.Listener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 func newRuntimeApp(a *app) *runtimeApp {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &runtimeApp{
-		app:               a,
-		ctx:               ctx,
-		cancel:            cancel,
-		clock:             wallClock{},
-		pollLoopDone:      make(chan struct{}),
-		subscribeLoopDone: make(chan struct{}),
+		app:    a,
+		ctx:    ctx,
+		cancel: cancel,
 		pollLoop: poll.New(poll.Options{
 			ListID:      a.cfg.JavDB.ListID,
 			Category:    a.cfg.QBT.Category,
@@ -234,9 +205,6 @@ func (rt *runtimeApp) start() error {
 	if err != nil {
 		return err
 	}
-	if rt.clock == nil {
-		rt.clock = wallClock{}
-	}
 	rt.listener = ln
 	rt.server = &http.Server{Handler: rt.metrics.Handler()}
 	rt.wg.Add(1)
@@ -250,35 +218,22 @@ func (rt *runtimeApp) start() error {
 		rt.wg.Add(1)
 		go func() {
 			defer rt.wg.Done()
-			defer close(rt.pollLoopDone)
 			rt.runPollLoop()
 		}()
-	} else {
-		close(rt.pollLoopDone)
 	}
 	if rt.cfg.Loop.Subscription > 0 {
 		rt.wg.Add(1)
 		go func() {
 			defer rt.wg.Done()
-			defer close(rt.subscribeLoopDone)
 			rt.runSubscriptionLoop()
 		}()
-	} else {
-		close(rt.subscribeLoopDone)
 	}
 	return nil
 }
 
-func (rt *runtimeApp) notifyRound(loop string) {
-	if rt.onRoundDone != nil {
-		rt.onRoundDone(loop)
-	}
-}
-
 func (rt *runtimeApp) runPollLoop() {
 	rt.pollLoop.Round(rt.ctx)
-	rt.notifyRound("poll")
-	ticker := rt.clock.NewTicker(rt.cfg.Loop.Poll)
+	ticker := time.NewTicker(rt.cfg.Loop.Poll)
 	defer ticker.Stop()
 	for {
 		select {
@@ -286,17 +241,15 @@ func (rt *runtimeApp) runPollLoop() {
 			return
 		case <-rt.paused.Done():
 			return
-		case <-ticker.Chan():
+		case <-ticker.C:
 			rt.pollLoop.Round(rt.ctx)
-			rt.notifyRound("poll")
 		}
 	}
 }
 
 func (rt *runtimeApp) runSubscriptionLoop() {
 	rt.subscribeLoop.Round(rt.ctx)
-	rt.notifyRound("subscription")
-	ticker := rt.clock.NewTicker(rt.cfg.Loop.Subscription)
+	ticker := time.NewTicker(rt.cfg.Loop.Subscription)
 	defer ticker.Stop()
 	for {
 		select {
@@ -304,9 +257,8 @@ func (rt *runtimeApp) runSubscriptionLoop() {
 			return
 		case <-rt.paused.Done():
 			return
-		case <-ticker.Chan():
+		case <-ticker.C:
 			rt.subscribeLoop.Round(rt.ctx)
-			rt.notifyRound("subscription")
 		}
 	}
 }
@@ -369,7 +321,15 @@ func checkJavDB(ctx context.Context, client *appapi.Client, listID string, dryRu
 	for _, list := range lists {
 		if list.ID == listID {
 			if _, err := client.TagVocabulary(ctx, 0); err != nil {
-				return logJavDBStartupFailure(err, dryRun, logger)
+				if appapi.IsAuthError(err) || appapi.IsPermanent(err) {
+					return logJavDBStartupFailure(err, dryRun, logger)
+				}
+				logger.Warn("JavDB tag vocabulary unavailable; screening will retry at runtime",
+					"field", "javdb.tag_vocabulary",
+					"reason", err.Error(),
+					"error_code", appapi.Classify(err),
+					"dry_run", dryRun,
+				)
 			}
 			logger.Info("JavDB startup check passed", "list_id", listID, "list_count", len(lists), "dry_run", dryRun)
 			return true

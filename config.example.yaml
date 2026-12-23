@@ -1,0 +1,26 @@
+javdb:
+  list_id: k4EVE4        # 必填 ^[A-Za-z0-9_-]{1,32}$
+
+subscriptions: []        # 可空；每项 id 是女优 actor id，note 只给人看
+#  - id: EvkJ
+#    note: 佳苗るか
+
+qbt:
+  url: http://qbittorrent.qbittorrent.svc.cluster.local:8082   # 必填，不带路径与 query
+  username: ""           # 可空
+  category: jav          # 默认 jav
+
+mteam:
+  enabled: true          # 仅在 JW_MTEAM_API_KEY 存在时有意义
+
+loop:
+  poll: 15m              # 默认 15m；0 = 关掉这条循环
+  subscription: 15m      # 默认 15m；0 = 关
+  max_per_round: 10      # 默认 10；两条循环各自一份
+
+http:
+  metrics_listen: ":9108"   # 默认 :9108
+
+log:
+  level: info               # info|debug|warn|error
+  format: json              # json|text

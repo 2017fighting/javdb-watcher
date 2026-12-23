@@ -94,12 +94,6 @@ func (c *Client) listPages(ctx context.Context) ([]listSimple, error) {
 	return out, nil
 }
 
-// ListItems reads the first page of a list (GET /api/v1/movies/tags with
-// filter_by=0:l:{list_id}).
-func (c *Client) ListItems(ctx context.Context, listID string) ([]ListItem, error) {
-	return c.ListItemsPage(ctx, listID, 1)
-}
-
 // ListItemsPage reads page page (1-based) of a list.
 func (c *Client) ListItemsPage(ctx context.Context, listID string, page int) ([]ListItem, error) {
 	listID = strings.TrimSpace(listID)

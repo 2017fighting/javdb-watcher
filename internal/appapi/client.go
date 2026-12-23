@@ -280,13 +280,6 @@ func (c *Client) GetJSON(ctx context.Context, path string, params url.Values, de
 	return c.getJSON(ctx, path, params, dest, false)
 }
 
-// PostFormJSON 发一次签名的 POST（application/x-www-form-urlencoded）。
-//
-// 建清单走的就是这条：`POST /api/v1/lists` 收的是表单，不是 JSON（JSON 被拒）。
-func (c *Client) PostFormJSON(ctx context.Context, path string, form url.Values, dest any) error {
-	return c.postFormJSON(ctx, path, form, dest, false)
-}
-
 // getJSON 是 GetJSON 的带开关版本：authenticated 为真时才附带 token。
 func (c *Client) getJSON(ctx context.Context, path string, params url.Values, dest any, authenticated bool) error {
 	raw, err := c.do(ctx, http.MethodGet, path, params, nil, authenticated)
@@ -296,7 +289,7 @@ func (c *Client) getJSON(ctx context.Context, path string, params url.Values, de
 	return decodeInto(path, raw, dest)
 }
 
-// postFormJSON 是 PostFormJSON 的带开关版本：authenticated 为真时才附带 token。
+// postFormJSON 发一次签名的表单 POST；authenticated 为真时才附带 token。
 func (c *Client) postFormJSON(ctx context.Context, path string, form url.Values, dest any, authenticated bool) error {
 	raw, err := c.do(ctx, http.MethodPost, path, nil, form, authenticated)
 	if err != nil {
@@ -571,12 +564,6 @@ func decodeInto(path string, raw json.RawMessage, dest any) error {
 func IsAuthError(err error) bool {
 	var ae *AuthError
 	return errors.As(err, &ae)
-}
-
-// IsBusinessError 报告 err 是否是业务校验错（success:0 + action:null）。
-func IsBusinessError(err error) bool {
-	var ae *APIError
-	return errors.As(err, &ae) && ae.IsBusiness()
 }
 
 // 稳定的错误分类码，供日志的 error_code 字段使用。

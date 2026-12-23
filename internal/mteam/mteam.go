@@ -22,21 +22,21 @@ type Options struct {
 	Observer func(result string)
 }
 
-// Integration is the M-Team client surface used by the poll loop.
-type Integration struct {
+// Client is the M-Team client surface used by the loops.
+type Client struct {
 	host     string
 	apiKey   string
 	http     *http.Client
 	observer func(string)
 }
 
-// New builds an M-Team integration.
-func New(opts Options) *Integration {
+// New builds an M-Team client.
+func New(opts Options) *Client {
 	host := strings.TrimSpace(opts.Host)
 	if host == "" {
 		host = DefaultHost
 	}
-	return &Integration{
+	return &Client{
 		host:     host,
 		apiKey:   strings.TrimSpace(opts.APIKey),
 		http:     opts.HTTP,
@@ -44,25 +44,18 @@ func New(opts Options) *Integration {
 	}
 }
 
-// Torrent is the result of resolving one candidate: the chosen search row,
-// the raw .torrent bytes, and the locally computed v1 infohash.
+// Torrent is the result of resolving one candidate: the raw .torrent bytes
+// and the locally computed v1 infohash.
 type Torrent struct {
-	ID        string
-	Name      string
-	Infohash  string
-	Label     string
-	SizeBytes int64
-	Bytes     []byte
+	Infohash string
+	Bytes    []byte
 }
-
-// LabelChinese marks a candidate whose labelsNew contains 中字.
-const LabelChinese = "中文"
 
 const searchPageSize = 100
 
 // Resolve searches by number, picks one candidate, downloads its private
 // torrent and computes the infohash from the raw bencode info bytes.
-func (i *Integration) Resolve(ctx context.Context, number string) (Torrent, error) {
+func (i *Client) Resolve(ctx context.Context, number string) (Torrent, error) {
 	number = strings.TrimSpace(number)
 	if number == "" {
 		return Torrent{}, ValidationError{Message: "取种需要番号：搜索的 keyword 就是它"}
@@ -70,7 +63,7 @@ func (i *Integration) Resolve(ctx context.Context, number string) (Torrent, erro
 	if i.apiKey == "" {
 		return Torrent{}, authError("search", "M-Team 未配置 api key", nil)
 	}
-	c := &client{baseURL: i.host, apiKey: i.apiKey, http: i.http, observer: i.observer}
+	c := &session{baseURL: i.host, apiKey: i.apiKey, http: i.http, observer: i.observer}
 	hits, err := c.search(ctx, number, searchPageSize)
 	if err != nil {
 		return Torrent{}, err
@@ -88,11 +81,7 @@ func (i *Integration) Resolve(ctx context.Context, number string) (Torrent, erro
 		return Torrent{}, protocolError("download", fmt.Sprintf("取回的种子不能用（id=%s）: %v", chosen.ID, err), err)
 	}
 	return Torrent{
-		ID:        chosen.ID,
-		Name:      chosen.Name,
-		Infohash:  infohash,
-		Label:     chosen.Label(),
-		SizeBytes: chosen.SizeBytes,
-		Bytes:     raw,
+		Infohash: infohash,
+		Bytes:    raw,
 	}, nil
 }

@@ -28,7 +28,7 @@ func detailMovie(id, number, title, release string, tags map[string]string) map[
 
 func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.vocab = []map[string]any{
 		{"category": "類別", "category_id": "category", "tags": []map[string]any{
 			{"id": "8", "name": "精選綜合"},
@@ -157,7 +157,7 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 
 func TestSubscriptionRoundDoesNotSkipSoloWorkByActorCount(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "soloMovie", "number": "SOLO-001", "release_date": "2026-12-22"},
 	})
@@ -199,7 +199,7 @@ func TestSubscriptionRoundDoesNotSkipSoloWorkByActorCount(t *testing.T) {
 
 func TestSubscriptionRoundAcceptsAllWhenVocabularyFailsThenRecovers(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "acceptedMovie", "number": "ACC-001", "release_date": "2026-12-22"},
 		{"id": "compMovie", "number": "CMP-001", "release_date": "2026-12-22"},
@@ -279,7 +279,7 @@ func TestSubscriptionRoundAcceptsAllWhenVocabularyFailsThenRecovers(t *testing.T
 
 func TestSubscriptionRoundCachesVocabularyUntilRestart(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "waitingMovie", "number": "WAIT-001", "release_date": "2026-12-22"},
 	})
@@ -313,7 +313,7 @@ func TestSubscriptionRoundCachesVocabularyUntilRestart(t *testing.T) {
 
 func TestSubscriptionSkipRecordIsUniqueAndNotCountedTwice(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "compMovie", "number": "CMP-001", "release_date": "2026-12-22"},
 	})
@@ -348,7 +348,7 @@ func TestSubscriptionSkipRecordIsUniqueAndNotCountedTwice(t *testing.T) {
 
 func TestSubscriptionScreenNeverAppliesToListItems(t *testing.T) {
 	ctx := context.Background()
-	fx := newFixture(t, 10, config.Subscription{ID: "actorA", Note: "A"})
+	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "bothMovie", "number": "BOTH-001", "release_date": "2026-12-22"},
 	})

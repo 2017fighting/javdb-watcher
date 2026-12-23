@@ -80,12 +80,6 @@ func IsPermanent(err error) bool {
 	}
 }
 
-// IsNotFound reports whether M-Team simply has no candidate for this number.
-func IsNotFound(err error) bool {
-	var notFound NotFoundError
-	return errors.As(err, &notFound)
-}
-
 func authError(op, detail string, err error) error {
 	return &Error{Code: CodeAuth, Op: op, Detail: detail, Err: err}
 }

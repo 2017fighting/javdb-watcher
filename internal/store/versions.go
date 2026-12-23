@@ -10,13 +10,14 @@ import (
 )
 
 const versionColumns = `infohash, movie_id, source, state, attempts, last_error,
-	next_attempt_at, list_removal_pending, payload, created_at, updated_at`
+	next_attempt_at, list_removal_pending, list_removal_attempts, payload, created_at, updated_at`
 
 func scanVersion(row pgx.Row) (Version, error) {
 	var v Version
 	err := row.Scan(
 		&v.Infohash, &v.MovieID, &v.Source, &v.State, &v.Attempts, &v.LastError,
-		&v.NextAttemptAt, &v.ListRemovalPending, &v.Payload, &v.CreatedAt, &v.UpdatedAt,
+		&v.NextAttemptAt, &v.ListRemovalPending, &v.ListRemovalAttempts, &v.Payload,
+		&v.CreatedAt, &v.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Version{}, ErrNotFound
@@ -35,11 +36,11 @@ func (s *Store) CreateVersion(ctx context.Context, v Version) (Version, error) {
 	updatedAt := nullableTime(v.UpdatedAt)
 	got, err := scanVersion(s.pool.QueryRow(ctx, `
 		INSERT INTO version (infohash, movie_id, source, state, attempts, last_error,
-			next_attempt_at, list_removal_pending, payload, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()), COALESCE($11, now()))
+			next_attempt_at, list_removal_pending, list_removal_attempts, payload, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now()), COALESCE($12, now()))
 		RETURNING `+versionColumns,
 		v.Infohash, v.MovieID, v.Source, v.State, v.Attempts, v.LastError,
-		v.NextAttemptAt, v.ListRemovalPending, v.Payload, createdAt, updatedAt,
+		v.NextAttemptAt, v.ListRemovalPending, v.ListRemovalAttempts, v.Payload, createdAt, updatedAt,
 	))
 	if err != nil {
 		return Version{}, fmt.Errorf("insert version: %w", err)
@@ -171,7 +172,8 @@ func (s *Store) RecordVersionTransientError(ctx context.Context, infohash, lastE
 func (s *Store) RecordListRemovalFailure(ctx context.Context, infohash, lastError string, nextAttemptAt time.Time) (Version, error) {
 	v, err := scanVersion(s.pool.QueryRow(ctx, `
 		UPDATE version
-		SET attempts = attempts + 1, last_error = $2, next_attempt_at = $3, updated_at = now()
+		SET list_removal_attempts = list_removal_attempts + 1,
+			last_error = $2, next_attempt_at = $3, updated_at = now()
 		WHERE infohash = $1 AND list_removal_pending AND state = 'handed_off'
 		RETURNING `+versionColumns,
 		infohash, lastError, nextAttemptAt,
@@ -188,7 +190,8 @@ func (s *Store) RecordListRemovalFailure(ctx context.Context, infohash, lastErro
 func (s *Store) ClearVersionListRemoval(ctx context.Context, infohash string) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE version
-		SET list_removal_pending = false, next_attempt_at = NULL, updated_at = now()
+		SET list_removal_pending = false, list_removal_attempts = 0,
+			next_attempt_at = NULL, updated_at = now()
 		WHERE infohash = $1
 	`, infohash)
 	if err != nil {

@@ -3,6 +3,7 @@ package pin_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/2017fighting/javdb-watcher/internal/pin"
 )
@@ -37,14 +38,8 @@ func TestSelectFiltersByInfohashShape(t *testing.T) {
 			wantOK:     false,
 		},
 		{
-			name:       "valid row with pikpak url is kept",
-			candidates: []pin.Candidate{{Hash: btih, PikPakURL: "https://keepshare.org/abc/magnet%3A%3Fxt%3Durn%3Abtih%3A" + btih}},
-			wantHash:   btih,
-			wantOK:     true,
-		},
-		{
-			name:       "valid row with zero size and zero files count is kept",
-			candidates: []pin.Candidate{{Hash: btih, Size: 0, FilesCount: 0}},
+			name:       "valid row with zero size is kept",
+			candidates: []pin.Candidate{{Hash: btih, Size: 0}},
 			wantHash:   btih,
 			wantOK:     true,
 		},
@@ -52,7 +47,7 @@ func TestSelectFiltersByInfohashShape(t *testing.T) {
 			name: "invalid rows do not hide a valid row",
 			candidates: []pin.Candidate{
 				{Hash: "ED2K"},
-				{Hash: strings.Repeat("b", 40), PikPakURL: "https://keepshare.org/abc"},
+				{Hash: strings.Repeat("b", 40)},
 			},
 			wantHash: strings.Repeat("b", 40),
 			wantOK:   true,
@@ -75,8 +70,16 @@ func TestSelectFiltersByInfohashShape(t *testing.T) {
 func TestSelectOrdersCandidates(t *testing.T) {
 	hashA := strings.Repeat("a", 40)
 	hashB := strings.Repeat("b", 40)
+	parseDate := func(value string) time.Time {
+		for _, layout := range []string{"2006-01-02", "01/02/2006"} {
+			if parsed, err := time.Parse(layout, value); err == nil {
+				return parsed
+			}
+		}
+		return time.Time{}
+	}
 	candidate := func(hash string, cnsub, hd bool, size int64, createdAt string) pin.Candidate {
-		return pin.Candidate{Hash: hash, CNSub: cnsub, HD: hd, Size: size, CreatedAt: createdAt}
+		return pin.Candidate{Hash: hash, CNSub: cnsub, HD: hd, Size: size, CreatedAt: parseDate(createdAt)}
 	}
 
 	tests := []struct {

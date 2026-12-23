@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"time"
 
@@ -27,7 +26,7 @@ type Outcome int
 const (
 	OutcomeHandedOff Outcome = iota
 	OutcomeWaitingForMagnet
-	OutcomeSkipped
+	OutcomeNoAction
 	OutcomeNotHandedOff
 )
 
@@ -118,61 +117,58 @@ func New(opts Options) *Enqueuer {
 		nowFn:              opts.Now,
 		pause:              opts.Pause,
 	}
-	if e.metrics == nil {
-		e.metrics = obs.New()
-	}
-	if e.logger == nil {
-		e.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if e.nowFn == nil {
-		e.nowFn = time.Now
-	}
-	if e.pause == nil {
-		e.pause = pause.New(e.metrics, e.logger)
-	}
+	deps := loopops.Deps{Metrics: e.metrics, Logger: e.logger, Now: e.nowFn, Pause: e.pause}.WithDefaults()
+	e.metrics, e.logger, e.nowFn, e.pause = deps.Metrics, deps.Logger, deps.Now, deps.Pause
 	return e
 }
 
 // Enqueue runs the shared path for one todo.
 func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	if e.pause.Paused() {
-		return OutcomeSkipped, nil
+		return OutcomeNoAction, nil
 	}
 	if _, err := e.store.VersionByMovieID(ctx, todo.MovieID); err == nil {
-		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" item already has a version",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), "item already has a version",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
 			"dry_run", e.dryRun,
 		)
-		return OutcomeSkipped, nil
+		return OutcomeNoAction, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
-		e.logger.Error(e.loop+" read version failed", "loop", e.loop, "movie_id", todo.MovieID, "error", err.Error())
-		return OutcomeSkipped, fmt.Errorf("%s read version for %s: %w", e.loop, todo.MovieID, err)
+		e.logger.Error("read version failed",
+			"loop", e.loop,
+			"movie_id", todo.MovieID,
+			"dry_run", e.dryRun,
+			"error", err.Error(),
+		)
+		return OutcomeNoAction, fmt.Errorf("%s read version for %s: %w", e.loop, todo.MovieID, err)
 	}
 
 	if e.pause.Paused() {
-		return OutcomeSkipped, nil
+		return OutcomeNoAction, nil
 	}
 	magnets, err := e.javdb.Magnets(ctx, todo.MovieID)
 	if err != nil {
 		loopops.RecordUpstreamError(e.metrics, "javdb", appapi.IsPermanent(err))
-		if !appapi.IsAuthError(err) {
-			e.logger.Error(e.loop+" read magnets failed",
-				"loop", e.loop,
-				"movie_id", todo.MovieID,
-				"number", todo.Number,
-				"error_code", appapi.Classify(err),
-				"error", err.Error(),
-			)
+		if appapi.IsAuthError(err) {
+			return OutcomeNoAction, fmt.Errorf("%s read magnets %s: %w", e.loop, todo.MovieID, err)
 		}
-		return OutcomeSkipped, fmt.Errorf("%s read magnets %s: %w", e.loop, todo.MovieID, err)
+		e.logger.Error("read magnets failed",
+			"loop", e.loop,
+			"movie_id", todo.MovieID,
+			"number", todo.Number,
+			"error_code", appapi.Classify(err),
+			"dry_run", e.dryRun,
+			"error", err.Error(),
+		)
+		return OutcomeNoAction, nil
 	}
 	e.metrics.RecordUpstream("javdb", "ok")
 
 	selected, ok := selectMagnet(magnets)
 	if !ok {
-		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" item waiting for magnet",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), "item waiting for magnet",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
@@ -187,7 +183,7 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	if e.mteam != nil && !e.pause.Paused() {
 		torrent, err := e.mteam.Resolve(ctx, todo.Number)
 		if err != nil {
-			e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" M-Team unavailable; falling back to JavDB magnet",
+			e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), "M-Team unavailable; falling back to JavDB magnet",
 				"loop", e.loop,
 				"movie_id", todo.MovieID,
 				"number", todo.Number,
@@ -203,26 +199,27 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	}
 
 	if _, err := e.store.GetVersion(ctx, infohash); err == nil {
-		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), e.loop+" infohash already recorded",
+		e.logger.Log(ctx, loopops.ItemLogLevel(e.dryRun), "infohash already recorded",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
 			"infohash", infohash,
 			"dry_run", e.dryRun,
 		)
-		return OutcomeSkipped, nil
+		return OutcomeNoAction, nil
 	} else if !errors.Is(err, store.ErrNotFound) {
-		e.logger.Error(e.loop+" read version by infohash failed",
+		e.logger.Error("read version by infohash failed",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"infohash", infohash,
+			"dry_run", e.dryRun,
 			"error", err.Error(),
 		)
-		return OutcomeSkipped, fmt.Errorf("%s read version %s: %w", e.loop, infohash, err)
+		return OutcomeNoAction, fmt.Errorf("%s read version %s: %w", e.loop, infohash, err)
 	}
 
 	if e.dryRun {
-		e.logger.Info(e.loop+" dry-run would hand off item",
+		e.logger.Info("dry-run would hand off item",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"number", todo.Number,
@@ -235,8 +232,13 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 	}
 
 	if _, _, err := e.store.CreateTaskIfAbsent(ctx, todo.MovieID, todo.Number, todo.SubscriptionID); err != nil {
-		e.logger.Error(e.loop+" persist task failed", "loop", e.loop, "movie_id", todo.MovieID, "error", err.Error())
-		return OutcomeSkipped, fmt.Errorf("%s persist task %s: %w", e.loop, todo.MovieID, err)
+		e.logger.Error("persist task failed",
+			"loop", e.loop,
+			"movie_id", todo.MovieID,
+			"dry_run", e.dryRun,
+			"error", err.Error(),
+		)
+		return OutcomeNoAction, fmt.Errorf("%s persist task %s: %w", e.loop, todo.MovieID, err)
 	}
 	now := e.nowFn()
 	version, err := e.store.CreateVersion(ctx, store.Version{
@@ -248,20 +250,22 @@ func (e *Enqueuer) Enqueue(ctx context.Context, todo Todo) (Outcome, error) {
 		UpdatedAt: now,
 	})
 	if err != nil {
-		e.logger.Error(e.loop+" persist pending version failed",
+		e.logger.Error("persist pending version failed",
 			"loop", e.loop,
 			"movie_id", todo.MovieID,
 			"infohash", infohash,
+			"dry_run", e.dryRun,
 			"error", err.Error(),
 		)
-		return OutcomeSkipped, fmt.Errorf("%s persist version %s: %w", e.loop, infohash, err)
+		return OutcomeNoAction, fmt.Errorf("%s persist version %s: %w", e.loop, infohash, err)
 	}
-	e.logger.Debug(e.loop+" version persisted pending",
+	e.logger.Debug("version persisted pending",
 		"loop", e.loop,
 		"movie_id", todo.MovieID,
 		"number", todo.Number,
 		"infohash", version.Infohash,
 		"source", version.Source,
+		"dry_run", e.dryRun,
 	)
 
 	handed, err := e.handoffVersion(ctx, version, todo.Number)
@@ -282,7 +286,11 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 	}
 	due, err := e.store.ListDuePendingVersions(ctx, e.nowFn())
 	if err != nil {
-		e.logger.Error(e.loop+" list due versions failed", "loop", e.loop, "error", err.Error())
+		e.logger.Error("list due versions failed",
+			"loop", e.loop,
+			"dry_run", e.dryRun,
+			"error", err.Error(),
+		)
 		return 0, fmt.Errorf("%s list due versions: %w", e.loop, err)
 	}
 	handedOff := 0
@@ -295,10 +303,11 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 		}
 		task, err := e.store.GetTask(ctx, v.MovieID)
 		if err != nil {
-			e.logger.Error(e.loop+" read task for due version failed",
+			e.logger.Error("read task for due version failed",
 				"loop", e.loop,
 				"movie_id", v.MovieID,
 				"infohash", v.Infohash,
+				"dry_run", e.dryRun,
 				"error", err.Error(),
 			)
 			return handedOff, fmt.Errorf("%s due version task %s: %w", e.loop, v.MovieID, err)
@@ -317,23 +326,25 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 			magnets, err := e.javdb.Magnets(ctx, v.MovieID)
 			if err != nil {
 				loopops.RecordUpstreamError(e.metrics, "javdb", appapi.IsPermanent(err))
-				if !appapi.IsAuthError(err) {
-					e.logger.Error(e.loop+" re-read magnets for retry failed",
-						"loop", e.loop,
-						"movie_id", v.MovieID,
-						"number", task.Number,
-						"infohash", v.Infohash,
-						"error_code", appapi.Classify(err),
-						"error", err.Error(),
-					)
+				if appapi.IsAuthError(err) {
+					return handedOff, fmt.Errorf("%s retry magnets %s: %w", e.loop, v.MovieID, err)
 				}
-				return handedOff, fmt.Errorf("%s retry magnets %s: %w", e.loop, v.MovieID, err)
+				e.logger.Error("re-read magnets for retry failed",
+					"loop", e.loop,
+					"movie_id", v.MovieID,
+					"number", task.Number,
+					"infohash", v.Infohash,
+					"error_code", appapi.Classify(err),
+					"dry_run", e.dryRun,
+					"error", err.Error(),
+				)
+				continue
 			}
 			e.metrics.RecordUpstream("javdb", "ok")
 			if !hasMagnetHash(magnets, v.Infohash) {
 				reason := fmt.Sprintf("magnet %s no longer present upstream", v.Infohash)
 				if e.dryRun {
-					e.logger.Info(e.loop+" dry-run would mark version failed",
+					e.logger.Info("dry-run would mark version failed",
 						"loop", e.loop,
 						"movie_id", v.MovieID,
 						"number", task.Number,
@@ -353,7 +364,7 @@ func (e *Enqueuer) RetryDue(ctx context.Context, maxHandoffs int) (int, error) {
 			}
 		}
 		if e.dryRun {
-			e.logger.Info(e.loop+" dry-run would retry handoff",
+			e.logger.Info("dry-run would retry handoff",
 				"loop", e.loop,
 				"movie_id", v.MovieID,
 				"number", task.Number,
@@ -387,12 +398,13 @@ func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number s
 		if qbittorrent.IsLoginFailure(err) {
 			// Login failure is a transient round-level skip: keep the version
 			// pending with no backoff so the next round probes immediately.
-			e.logger.Warn(e.loop+" qbittorrent login failed; skipping round",
+			e.logger.Warn("qbittorrent login failed; skipping round",
 				"loop", e.loop,
 				"movie_id", v.MovieID,
 				"number", number,
 				"infohash", v.Infohash,
 				"category", e.category,
+				"dry_run", e.dryRun,
 				"error", err.Error(),
 			)
 			return false, fmt.Errorf("%s qbittorrent login for %s: %w", e.loop, v.Infohash, err)
@@ -403,25 +415,27 @@ func (e *Enqueuer) handoffVersion(ctx context.Context, v store.Version, number s
 		return false, nil
 	}
 	if alreadyExists {
-		e.logger.Info(e.loop+" infohash already in qbittorrent",
+		e.logger.Info("infohash already in qbittorrent",
 			"loop", e.loop,
 			"movie_id", v.MovieID,
 			"number", number,
 			"infohash", v.Infohash,
+			"dry_run", e.dryRun,
 		)
 	}
 
 	if _, err := e.store.UpdateVersionHandedOff(ctx, v.Infohash, e.listRemovalPending); err != nil {
-		e.logger.Error(e.loop+" mark version handed off failed",
+		e.logger.Error("mark version handed off failed",
 			"loop", e.loop,
 			"movie_id", v.MovieID,
 			"infohash", v.Infohash,
+			"dry_run", e.dryRun,
 			"error", err.Error(),
 		)
 		return false, fmt.Errorf("%s mark handed off %s: %w", e.loop, v.Infohash, err)
 	}
 	e.metrics.IncHandoff(e.loop)
-	e.logger.Debug(e.loop+" item handed off",
+	e.logger.Debug("item handed off",
 		"loop", e.loop,
 		"movie_id", v.MovieID,
 		"number", number,
@@ -441,16 +455,17 @@ func (e *Enqueuer) recordAddFailure(ctx context.Context, v store.Version, number
 	nextAttemptAt := e.nowFn().Add(loopops.Backoff(attempt))
 	updated, uerr := e.store.RecordVersionTransientError(ctx, v.Infohash, err.Error(), nextAttemptAt)
 	if uerr != nil {
-		e.logger.Error(e.loop+" record version transient failure failed",
+		e.logger.Error("record version transient failure failed",
 			"loop", e.loop,
 			"movie_id", v.MovieID,
 			"number", number,
 			"infohash", v.Infohash,
+			"dry_run", e.dryRun,
 			"error", uerr.Error(),
 		)
 		return fmt.Errorf("record transient failure %s: %w", v.Infohash, uerr)
 	}
-	e.logger.Warn(e.loop+" version add failed, will retry",
+	e.logger.Warn("version add failed, will retry",
 		"loop", e.loop,
 		"movie_id", v.MovieID,
 		"number", number,
@@ -459,6 +474,7 @@ func (e *Enqueuer) recordAddFailure(ctx context.Context, v store.Version, number
 		"category", e.category,
 		"attempt", updated.Attempts,
 		"next_attempt_at", updated.NextAttemptAt,
+		"dry_run", e.dryRun,
 		"error", err.Error(),
 	)
 	return nil
@@ -466,16 +482,17 @@ func (e *Enqueuer) recordAddFailure(ctx context.Context, v store.Version, number
 
 func (e *Enqueuer) markVersionFailed(ctx context.Context, v store.Version, number, reason string) error {
 	if _, err := e.store.UpdateVersionFailed(ctx, v.Infohash, reason); err != nil {
-		e.logger.Error(e.loop+" mark version failed failed",
+		e.logger.Error("mark version failed failed",
 			"loop", e.loop,
 			"movie_id", v.MovieID,
 			"number", number,
 			"infohash", v.Infohash,
+			"dry_run", e.dryRun,
 			"error", err.Error(),
 		)
 		return fmt.Errorf("mark version failed %s: %w", v.Infohash, err)
 	}
-	e.logger.Error(e.loop+" version failed permanently",
+	e.logger.Error("version failed permanently",
 		"loop", e.loop,
 		"movie_id", v.MovieID,
 		"number", number,
@@ -483,6 +500,7 @@ func (e *Enqueuer) markVersionFailed(ctx context.Context, v store.Version, numbe
 		"source", v.Source,
 		"category", e.category,
 		"attempt", v.Attempts+1,
+		"dry_run", e.dryRun,
 		"error", reason,
 	)
 	return nil
@@ -522,18 +540,13 @@ func (e *Enqueuer) ensureAdded(ctx context.Context, infohash, number, source str
 func selectMagnet(magnets []appapi.Magnet) (pin.Candidate, bool) {
 	candidates := make([]pin.Candidate, 0, len(magnets))
 	for _, magnet := range magnets {
-		createdAt := ""
-		if !magnet.CreatedAt.IsZero() {
-			createdAt = magnet.CreatedAt.UTC().Format("2006-01-02")
-		}
 		candidates = append(candidates, pin.Candidate{
-			Name:       magnet.Name,
-			Hash:       magnet.Hash,
-			Size:       magnet.SizeMiB,
-			CNSub:      magnet.Cnsub,
-			HD:         magnet.HD,
-			FilesCount: 0,
-			CreatedAt:  createdAt,
+			Name:      magnet.Name,
+			Hash:      magnet.Hash,
+			Size:      magnet.SizeMiB,
+			CNSub:     magnet.Cnsub,
+			HD:        magnet.HD,
+			CreatedAt: magnet.CreatedAt,
 		})
 	}
 	return pin.Select(candidates)

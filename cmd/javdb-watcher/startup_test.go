@@ -35,6 +35,8 @@ type fakeJavDB struct {
 	listIDs    []string
 	listsCode  int
 	listsBody  string
+	tagsCode   int
+	tagsBody   string
 	requests   []recordedRequest
 	violations []string
 }
@@ -164,6 +166,17 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		if got := q.Get("type"); got != "0" {
 			f.violate("tags type = %q, want 0", got)
 		}
+		f.mu.Lock()
+		tagsCode, tagsBody := f.tagsCode, f.tagsBody
+		f.mu.Unlock()
+		if tagsBody != "" {
+			if tagsCode == 0 {
+				tagsCode = http.StatusOK
+			}
+			w.WriteHeader(tagsCode)
+			_, _ = w.Write([]byte(tagsBody))
+			return
+		}
 		_, _ = w.Write([]byte(`{"success":1,"action":null,"message":null,"data":{"tags":[]}}`))
 	default:
 		f.violate("unexpected request path %q", r.URL.Path)
@@ -286,6 +299,28 @@ func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
 	}
 	if !sawTags {
 		t.Error("startup did not call token-required tags probe with Authorization: Bearer bad-token")
+	}
+}
+
+func TestStartupTagVocabularyTransientFailureStillStarts(t *testing.T) {
+	f, srv := newFakeJavDB(t, "token-secret-value", "k4EVE4")
+	f.tagsCode = http.StatusBadGateway
+	f.tagsBody = "bad gateway"
+	_, qbtSrv := newFakeQBTLoginOK(t)
+	env := map[string]string{
+		"JW_JAVDB_TOKEN":  "token-secret-value",
+		"JW_DATABASE_URL": testDSN,
+	}
+	raw, logs := runBinaryStartupOK(t, srv, qbtSrv.URL, validConfig, env)
+	requireNoViolations(t, f)
+	warned := false
+	for _, log := range logs {
+		if log["level"] == "warn" && log["field"] == "javdb.tag_vocabulary" {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("missing tag vocabulary warn log; output:\n%s", raw)
 	}
 }
 
