@@ -198,6 +198,14 @@ type Client struct {
 	fallbackDevices *DeviceManager
 	// HTTP 允许注入测试用的 transport。为零值时使用带超时的默认客户端。
 	HTTP *http.Client
+	// MinInterval 是同一实例两次上游请求之间的最小间隔（规格 §5.1
+	// 「风控纪律」：~1s/req）。<=0 不限速，只用于测试。生产由 main 设为
+	// DefaultMinInterval。
+	MinInterval time.Duration
+	// paceMu/nextSlot 记录上一请求占的时段，让并发的两条循环（poll /
+	// subscription）合起来也遵守同一个间隔。
+	paceMu   sync.Mutex
+	nextSlot time.Time
 }
 
 // defaultTransport 是所有 Client 共用的一份 Transport。
@@ -224,6 +232,10 @@ const (
 	maxTransportRetries = 2
 	retryBase           = 400 * time.Millisecond
 )
+
+// 默认请求间隔：javdb 有并发自帽与临时封号，javdb_rss 的先例是 ~0.85s/req，
+// 这里取整到 1s。一个订阅轮 ~40 个请求也只花 ~40s，远小于 15m 的循环间隔。
+const DefaultMinInterval = time.Second
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
@@ -505,8 +517,41 @@ func (c *Client) wait(attempt int) {
 	time.Sleep(d)
 }
 
+// pace 等到下一个允许发请求的时段。先占槽再等，让并发调用方（两条循环、
+// 重试与设备登记）合起来也按 MinInterval 排队。ctx 取消时返回传输类错误，
+// 由调用方的通常分类当作 transient 处理。
+func (c *Client) pace(ctx context.Context, path string) error {
+	if c.MinInterval <= 0 {
+		return nil
+	}
+	c.paceMu.Lock()
+	now := time.Now()
+	slot := now
+	if c.nextSlot.After(now) {
+		slot = c.nextSlot
+	}
+	c.nextSlot = slot.Add(c.MinInterval)
+	c.paceMu.Unlock()
+
+	wait := time.Until(slot)
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return &TransportError{Path: path, Err: ctx.Err()}
+	case <-timer.C:
+		return nil
+	}
+}
+
 // send 发送一次已签名的请求并解析响应信封。
 func (c *Client) send(req *http.Request, path string) (json.RawMessage, error) {
+	if err := c.pace(req.Context(), path); err != nil {
+		return nil, err
+	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, &TransportError{Path: path, Err: err}
