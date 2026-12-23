@@ -182,8 +182,10 @@ type Client struct {
 	// Host 形如 https://jdforrepam.com，结尾斜杠会被去掉。
 	Host string
 	// Token 是用户手工从 App 导出的 JWT。空字符串表示匿名请求；
-	// 非空时也只有明确要求登录态的方法（Magnets、TagVocabulary、删清单项）
-	// 才会带上 Authorization 头，匿名读不附带。
+	// 非空时也只有明确要求登录态的方法（Lists、Detail、Magnets、
+	// TagVocabulary、删清单项）才会带上 Authorization 头，匿名读不附带。
+	// 实测（2026-12-23）：lists/simple 与 /api/v4/movies/{id} 匿名即
+	// JWTVerificationError，而 movies/tags 的清单项与女优取数匿名可读。
 	Token string
 	// Identity 是设备与版本信息。
 	Identity Identity

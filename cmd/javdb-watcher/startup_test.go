@@ -98,8 +98,9 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		if c.method != http.MethodGet {
 			f.violate("lists method = %s, want GET", c.method)
 		}
-		if got := c.header.Get("authorization"); got != "" {
-			f.violate("lists authorization = %q, want empty (anonymous read)", got)
+		if got := c.header.Get("authorization"); got != "Bearer "+f.wantToken {
+			_, _ = w.Write([]byte(`{"success":0,"action":"JWTVerificationError","message":"token invalid","data":null}`))
+			return
 		}
 		if got := c.header.Get("accept-language"); got != "zh-CN" {
 			f.violate("lists accept-language = %q, want zh-CN", got)
@@ -285,20 +286,14 @@ func TestStartupTokenRejectedExitsOneBeforePostgresWait(t *testing.T) {
 	f.mu.Lock()
 	requests := append([]recordedRequest(nil), f.requests...)
 	f.mu.Unlock()
-	sawLists, sawTags := false, false
+	sawLists := false
 	for _, req := range requests {
-		switch req.path {
-		case "/api/v1/lists/simple":
-			sawLists = true
-		case "/api/v2/tags":
-			sawTags = req.method == http.MethodGet && req.header.Get("authorization") == "Bearer bad-token"
+		if req.path == "/api/v1/lists/simple" {
+			sawLists = req.header.Get("authorization") == "Bearer bad-token"
 		}
 	}
 	if !sawLists {
-		t.Error("startup did not call anonymous lists probe")
-	}
-	if !sawTags {
-		t.Error("startup did not call token-required tags probe with Authorization: Bearer bad-token")
+		t.Error("startup did not call token-required lists probe with Authorization: Bearer bad-token")
 	}
 }
 
@@ -441,8 +436,8 @@ func TestStartupJavDBProbeUsesSignedV2Requests(t *testing.T) {
 			t.Errorf("lists request missing %s", header)
 		}
 	}
-	if got := requests[1].header.Get("authorization"); got != "" {
-		t.Errorf("authorization = %q, want empty", got)
+	if got := requests[1].header.Get("authorization"); got != "Bearer token-secret-value" {
+		t.Errorf("authorization = %q, want Bearer token-secret-value", got)
 	}
 	if got := requests[1].header.Get("accept-language"); got != "zh-CN" {
 		t.Errorf("accept-language = %q, want zh-CN", got)

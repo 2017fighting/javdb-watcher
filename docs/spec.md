@@ -133,12 +133,12 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 
 | 操作 | 端点 | 要点 |
 |---|---|---|
-| 清单列表（**启动探测**） | `GET /api/v1/lists/simple` | 按 id 匹配；配置的 `list_id` 不在返回里 → **拒启动**（#3） |
-| 读清单项 | `GET /api/v1/movies/tags?filter_by=0:l:{list_id}` | 每项只有 `{id, number}`，**没有时间戳**（#5）；空页即止；`limit` 服务端上限 50 |
-| 删清单项 | `POST /api/v1/lists/{id}/movie_actions` | form `name=remove` + `movie_id`。⚠️ `name` 取值**必须是代码常量**：未知/缺失**默认执行 remove**（规格里的头号地雷） |
+| 清单列表（**启动探测**） | `GET /api/v1/lists/simple` | **要 token**（匿名 `JWTVerificationError`，2026-12-23 实测）；按 id 匹配；配置的 `list_id` 不在返回里 → **拒启动**（#3） |
+| 读清单项 | `GET /api/v1/movies/tags?filter_by=0:l:{list_id}` | 匿名可读；每项只有 `{id, number}`，**没有时间戳**（#5）；空页即止；`limit` 服务端上限 50 |
+| 删清单项 | `POST /api/v1/lists/{id}/movie_actions` | 要 token；form `name=remove` + `movie_id`。⚠️ `name` 取值**必须是代码常量**：未知/缺失**默认执行 remove**（规格里的头号地雷） |
 | 磁力候选 | `GET /api/v1/movies/{movie_id}/magnets` | **要 token**（匿名 `JWTVerificationError`）。返回的是 **btih-only 投影**：`hash` 恒 40 位 hex，ed2k 被上游剥掉（#2） |
 | 订阅取数 | `GET /api/v1/movies/tags?filter_by=0:a:{actor_id}&sort_by=release&order_by=desc&page=N` | 匿名可读；每页 50；取 3 页（#5） |
-| 作品详情 | `GET /api/v4/movies/{id}?from_rankings=false` | 只要 `tags`（类別判据）与 `title`（跳过行/日志）；`from_rankings=false` 照 oh-my-mdc 的请求形状 |
+| 作品详情 | `GET /api/v4/movies/{id}?from_rankings=false` | **要 token**（匿名 `JWTVerificationError`，2026-12-23 实测）；只要 `tags`（类別判据）与 `title`（跳过行/日志）；`from_rankings=false` 照 oh-my-mdc 的请求形状 |
 | 标签词表 | `GET /api/v2/tags?type=0` | 要 token；把类别名反查成 id；进程内缓存，重启重取 |
 
 **磁力候选的形状**（#2 实测，22 部 / 141 行，2026-12-22）：
@@ -153,7 +153,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 
 **语言**：`lang` **钉死 `zh-CN`**，不做配置项——类別判据按中文名匹配，可配就等于送一条「改成 ja 就永远不筛」的静默路径（#10）。
 
-**风控纪律**：并发自帽 8；只有删清单项用登录态，读尽量匿名——这是 oh-my-mdc 的既有纪律（javdb_rss 先例，~0.85s/req），本项目照办；#2 未就此另行实测。
+**风控纪律**：并发自帽 8；只有确认要求登录态的端点带 token（清单列表、作品详情、磁力候选、标签词表、删清单项——2026-12-23 实测 `lists/simple` 与 `/api/v4/movies/{id}` 匿名即 `JWTVerificationError`），其余读匿名（清单项、女优取数匿名可读）——这是 oh-my-mdc 的既有纪律（javdb_rss 先例，~0.85s/req）。
 
 ### 5.2 M-Team（可选）
 
@@ -229,7 +229,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 | **暂态停摆** | Postgres 连不上；qbt 登录失败；一整轮详情全挂 | 本轮跳过、下一轮照探 | 自愈即恢复，靠 `jw_loop_last_success_timestamp_seconds` 自证 |
 
 - 停摆**不落库**：重启时启动自检重新回答「token 还好吗」。
-- 为什么必须有终态停摆：token 不按时间过期，而清单项读取匿名可读、`/magnets` 要 token。**坏 token 的默认表现是「清单照读、每件待办都像没磁力」**，叠上「无磁力不告警」就是一条永久静默的死循环，而且看起来跟「今天没有新片」一模一样。
+- 为什么必须有终态停摆：token 不按时间过期，但清单列表、作品详情、磁力候选、标签词表都要它。**坏 token 的默认表现是「清单照读、每件待办都像没磁力」**（清单项读取匿名可读），叠上「无磁力不告警」就是一条永久静默的死循环，而且看起来跟「今天没有新片」一模一样。
 
 ### 6.7 启动自检（#3）
 

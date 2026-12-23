@@ -75,8 +75,8 @@ func (c *Client) listPages(ctx context.Context) ([]listSimple, error) {
 	seen := make(map[string]bool)
 	for page := 1; page <= maxListPages; page++ {
 		var env listEnvelope
-		if err := c.GetJSON(ctx, "/api/v1/lists/simple",
-			url.Values{"page": {fmt.Sprint(page)}}, &env); err != nil {
+		if err := c.getJSON(ctx, "/api/v1/lists/simple",
+			url.Values{"page": {fmt.Sprint(page)}}, &env, true); err != nil {
 			return nil, fmt.Errorf("取清单第 %d 页: %w", page, err)
 		}
 		if len(env.Lists) == 0 {

@@ -171,8 +171,8 @@ func (f *fakeJavDB) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"success": 1, "action": nil, "message": nil, "data": map[string]any{"tags": vocab}})
 	case strings.HasPrefix(r.URL.Path, "/api/v4/movies/"):
-		if got := r.Header.Get("authorization"); got != "" {
-			http.Error(w, "movie detail read carried authorization "+got, http.StatusBadRequest)
+		if got := r.Header.Get("authorization"); got != "Bearer "+testToken {
+			http.Error(w, "movie detail read missing token: "+got, http.StatusUnauthorized)
 			return
 		}
 		movieID := strings.TrimPrefix(r.URL.Path, "/api/v4/movies/")
