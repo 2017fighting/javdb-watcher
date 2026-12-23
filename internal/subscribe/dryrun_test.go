@@ -88,7 +88,7 @@ func TestSubscriptionRoundDryRunZeroWritesIncludingFloorAndSkipAndInfoLogs(t *te
 		"number":       "SUB-002",
 		"title":        "Best Of Compilation",
 		"release_date": "2026-12-22",
-		"tags":         []map[string]any{{"id": "8", "name": "精選綜合"}},
+		"tags":         []map[string]any{{"id": "8", "name": "精选综合"}},
 	})
 	javdb.setDetail("m-good", map[string]any{
 		"id":           "m-good",

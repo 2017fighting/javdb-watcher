@@ -31,21 +31,26 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	fx := newFixture(t, 10, config.Subscription{ActressActorID: "actorA", Note: "A"})
 	fx.javdb.vocab = []map[string]any{
 		{"category": "類別", "category_id": "category", "tags": []map[string]any{
-			{"id": "8", "name": "精選綜合"},
-			{"id": "10", "name": "4 小時以上作品"},
+			{"id": "8", "name": "精选综合"},
+			{"id": "10", "name": "4小时以上作品"},
+			{"id": "161", "name": "16小时以上作品"},
 			{"id": "28", "name": "單體作品"},
 		}},
 	}
 	fx.javdb.setActorPages("actorA", []map[string]string{
 		{"id": "compMovie", "number": "CMP-001", "release_date": "2026-12-22"},
 		{"id": "longMovie", "number": "LNG-001", "release_date": "2026-12-22"},
+		{"id": "extraLongMovie", "number": "XLP-001", "release_date": "2026-12-22"},
 		{"id": "keepMovie", "number": "KEEP-001", "release_date": "2026-12-22"},
 	})
 	fx.javdb.setDetail("compMovie", detailMovie("compMovie", "CMP-001", "Compilation Title", "2026-12-21", map[string]string{
-		"8": "精選綜合",
+		"8": "精选综合",
 	}))
 	fx.javdb.setDetail("longMovie", detailMovie("longMovie", "LNG-001", "Long Title", "2026-12-20", map[string]string{
-		"10": "4 小時以上作品",
+		"10": "4小时以上作品",
+	}))
+	fx.javdb.setDetail("extraLongMovie", detailMovie("extraLongMovie", "XLP-001", "Extra Long Title", "2026-12-19", map[string]string{
+		"161": "16小时以上作品",
 	}))
 	fx.javdb.setDetail("keepMovie", detailMovie("keepMovie", "KEEP-001", "Keep Title", "2026-12-22", map[string]string{
 		"28": "單體作品",
@@ -53,6 +58,7 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	fx.javdb.setMagnets("keepMovie", validMagnet(hashA, true, true, 100, "2026-12-22"))
 	fx.javdb.setMagnets("compMovie", validMagnet(hashB, true, true, 100, "2026-12-22"))
 	fx.javdb.setMagnets("longMovie", validMagnet(strings.Repeat("c", 40), true, true, 100, "2026-12-22"))
+	fx.javdb.setMagnets("extraLongMovie", validMagnet(strings.Repeat("d", 40), true, true, 100, "2026-12-22"))
 
 	if err := fx.loop.Round(ctx); err != nil {
 		t.Fatalf("Round: %v", err)
@@ -66,8 +72,8 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skips) != 2 {
-		t.Fatalf("skips = %+v, want 2", skips)
+	if len(skips) != 3 {
+		t.Fatalf("skips = %+v, want 3", skips)
 	}
 	byMovie := map[string]store.SubscriptionSkip{}
 	for _, sk := range skips {
@@ -90,8 +96,12 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	if long.ReleaseDate == nil || long.ReleaseDate.Format("2006-01-02") != "2026-12-20" {
 		t.Errorf("long-form skip release_date = %v, want 2026-12-20", long.ReleaseDate)
 	}
+	extraLong := byMovie["extraLongMovie"]
+	if extraLong.Reason != store.SkipReasonLongForm || extraLong.Number != "XLP-001" {
+		t.Errorf("16h long-form skip = %+v", extraLong)
+	}
 
-	for _, id := range []string{"compMovie", "longMovie"} {
+	for _, id := range []string{"compMovie", "longMovie", "extraLongMovie"} {
 		if _, err := fx.store.GetTask(ctx, id); err != store.ErrNotFound {
 			t.Errorf("%s task err = %v, want ErrNotFound", id, err)
 		}
@@ -111,8 +121,8 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	if got := testutil.ToFloat64(fx.metrics.SkippedTotal.WithLabelValues(store.SkipReasonCompilation)); got != 1 {
 		t.Errorf("skipped_total{compilation} = %v, want 1", got)
 	}
-	if got := testutil.ToFloat64(fx.metrics.SkippedTotal.WithLabelValues(store.SkipReasonLongForm)); got != 1 {
-		t.Errorf("skipped_total{long_form} = %v, want 1", got)
+	if got := testutil.ToFloat64(fx.metrics.SkippedTotal.WithLabelValues(store.SkipReasonLongForm)); got != 2 {
+		t.Errorf("skipped_total{long_form} = %v, want 2", got)
 	}
 	if got := testutil.ToFloat64(fx.metrics.ScreenVocabularyOK); got != 1 {
 		t.Errorf("screen_vocabulary_ok = %v, want 1", got)
@@ -142,7 +152,7 @@ func TestSubscriptionRoundScreensCompilationAndLongForm(t *testing.T) {
 	for _, line := range fx.logLines(t) {
 		if line["level"] == "info" && line["loop"] == "subscription" && line["dry_run"] == false {
 			summaryFound = true
-			if line["seen"] != float64(3) || line["handed_off"] != float64(1) || line["skipped"] != float64(2) {
+			if line["seen"] != float64(4) || line["handed_off"] != float64(1) || line["skipped"] != float64(3) {
 				t.Errorf("summary fields = %v", line)
 			}
 		}
@@ -208,7 +218,7 @@ func TestSubscriptionRoundAcceptsAllWhenVocabularyFailsThenRecovers(t *testing.T
 		"28": "單體作品",
 	}))
 	fx.javdb.setDetail("compMovie", detailMovie("compMovie", "CMP-001", "Compilation", "2026-12-22", map[string]string{
-		"8": "精選綜合",
+		"8": "精选综合",
 	}))
 	fx.javdb.setMagnets("acceptedMovie", validMagnet(hashA, true, true, 100, "2026-12-22"))
 	fx.javdb.setVocabFailure(true)
@@ -318,7 +328,7 @@ func TestSubscriptionSkipRecordIsUniqueAndNotCountedTwice(t *testing.T) {
 		{"id": "compMovie", "number": "CMP-001", "release_date": "2026-12-22"},
 	})
 	fx.javdb.setDetail("compMovie", detailMovie("compMovie", "CMP-001", "Compilation", "2026-12-22", map[string]string{
-		"8": "精選綜合",
+		"8": "精选综合",
 	}))
 
 	for i := 1; i <= 2; i++ {
@@ -356,7 +366,7 @@ func TestSubscriptionScreenNeverAppliesToListItems(t *testing.T) {
 		{"id": "bothMovie", "number": "BOTH-001"},
 	})
 	fx.javdb.setDetail("bothMovie", detailMovie("bothMovie", "BOTH-001", "Both Title", "2026-12-22", map[string]string{
-		"8": "精選綜合",
+		"8": "精选综合",
 	}))
 	fx.javdb.setMagnets("bothMovie", validMagnet(hashA, true, true, 100, "2026-12-22"))
 

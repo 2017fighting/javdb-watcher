@@ -14,8 +14,13 @@ import (
 const (
 	tagTypeCategories = 0
 
-	screenTagCompilation = "精選綜合"
-	screenTagLongForm    = "4 小時以上作品"
+	// 词表名字取自 lang 钉死的 zh-CN（`GET /api/v2/tags?type=0`，
+	// 2026-12-23 实测简化字无空格）：id 8 "精选综合"，id 10 "4小时以上作品"，
+	// id 161 "16小时以上作品"。写成繁体/带空格的名字一条也对不上（v0.1.2 的筛子就是这样
+	// 空转了一整天，skipped 恒为 0）。
+	screenTagCompilation = "精选综合"
+	screenTagLongForm4H  = "4小时以上作品"
+	screenTagLongForm16H = "16小时以上作品"
 )
 
 // screenRules maps vocabulary tag ids to the skip reason they trigger.
@@ -58,7 +63,7 @@ func buildScreenRules(tags []appapi.Tag) screenRules {
 		switch tag.Name {
 		case screenTagCompilation:
 			reasons[tag.ID] = store.SkipReasonCompilation
-		case screenTagLongForm:
+		case screenTagLongForm4H, screenTagLongForm16H:
 			reasons[tag.ID] = store.SkipReasonLongForm
 		}
 	}
