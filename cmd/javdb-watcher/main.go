@@ -33,6 +33,7 @@ const defaultConnectBudget = 60 * time.Second
 type runtimeOverrides struct {
 	mteamHost             string
 	javdbHost             string
+	javdbMinInterval      time.Duration
 	databaseConnectBudget time.Duration
 }
 
@@ -98,6 +99,7 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	overrides := runtimeOverrides{
 		mteamHost:             mteam.DefaultHost,
 		javdbHost:             appapi.DefaultHost,
+		javdbMinInterval:      appapi.DefaultMinInterval,
 		databaseConnectBudget: defaultConnectBudget,
 	}
 	applyTestHooks(lookupEnv, &overrides)
@@ -115,10 +117,11 @@ func startup(args []string, lookupEnv func(string) (string, bool)) (*app, int) {
 	}
 
 	client := &appapi.Client{
-		Host:     overrides.javdbHost,
-		Token:    cfg.JavDBToken,
-		Identity: appapi.DefaultIdentity(),
-		Devices:  appapi.NewDeviceManager(),
+		Host:        overrides.javdbHost,
+		Token:       cfg.JavDBToken,
+		Identity:    appapi.DefaultIdentity(),
+		Devices:     appapi.NewDeviceManager(),
+		MinInterval: overrides.javdbMinInterval,
 	}
 	if !checkJavDB(context.Background(), client, cfg.JavDB.ListID, *dryRun, logger) {
 		logger.Error("startup checks failed", "invalid", 1)

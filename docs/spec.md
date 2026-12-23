@@ -153,7 +153,7 @@ pending ──瞬时错──→ 仍是 pending：attempts++ · last_error · ne
 
 **语言**：`lang` **钉死 `zh-CN`**，不做配置项——类別判据按中文名匹配，可配就等于送一条「改成 ja 就永远不筛」的静默路径（#10）。
 
-**风控纪律**：并发自帽 8；只有确认要求登录态的端点带 token（清单列表、作品详情、磁力候选、标签词表、删清单项——2026-12-23 实测 `lists/simple` 与 `/api/v4/movies/{id}` 匿名即 `JWTVerificationError`），其余读匿名（清单项、女优取数匿名可读）——这是 oh-my-mdc 的既有纪律（javdb_rss 先例，~0.85s/req）。
+**风控纪律**：并发自帽 8；**同一实例的每个 JavDB 请求（含设备登记与重试）间隔 ≥ 1s**（`appapi.DefaultMinInterval`，main 显式设到 Client；poll 与 subscription 两条循环共用一条队列；测试构建默认关掉，`JW_JAVDB_MIN_INTERVAL` 可覆盖）；只有确认要求登录态的端点带 token（清单列表、作品详情、磁力候选、标签词表、删清单项——2026-12-23 实测 `lists/simple` 与 `/api/v4/movies/{id}` 匿名即 `JWTVerificationError`），其余读匿名（清单项、女优取数匿名可读）——这是 oh-my-mdc 的既有纪律（javdb_rss 先例，~0.85s/req）。
 
 ### 5.2 M-Team（可选）
 
